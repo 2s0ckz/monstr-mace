@@ -295,11 +295,18 @@ class DensityAgent:
 
 
 class StrainAgent:
-    """prox of h_E = lam_E ||E||^2 + smooth_E / 2 sum_d ||D2_d E||^2 (D2_d: second differences along axis d, interior
-    only, as Harel's _sdiff): (2 lam_E + smooth_E K + lam) E = lam v, K = K1 (+) K1 (+) K1 with K1 = D2^T D2 (n x n),
-    solved exactly in K1's eigenbasis (applied along each axis)."""
+    """prox of h_E = lam_E ||E||^2 + smooth_E / 2 sum_d ||W_d D2_d E||^2 (D2_d: second differences along axis d; W_d
+    keeps the rows whose three voxels are all in the support, objective.strain_rows): A E = lam v with
+    A = (2 lam_E + lam) I + smooth_E sum_d D2_d^T W_d D2_d, the same for each strain component.
 
-    def __init__(self, n, lam_E, smooth_E, dev="cuda"):
+    A differs from the whole grid's operator A0 (all rows kept: K1 (+) K1 (+) K1, K1 = D2^T D2) only by the rows that
+    cross the support's surface, so A0, solved exactly in K1's eigenbasis, preconditions conjugate gradients on A
+    well. Each component is solved on its own (one component's CG vectors alive), started from the previous call's
+    output, to a relative residual RTOL."""
+
+    RTOL, MAXITER = 1e-5, 100
+
+    def __init__(self, n, lam_E, smooth_E, rows, dev="cuda"):
         D2 = np.zeros((n - 2, n))
         for i in range(n - 2):
             D2[i, i:i + 3] = (1.0, -2.0, 1.0)
@@ -307,19 +314,48 @@ class StrainAgent:
         self.Q = torch.as_tensor(Q, device=dev, dtype=torch.float32)
         e = torch.as_tensor(ev, device=dev, dtype=torch.float32)
         self.ksum = e[:, None, None] + e[None, :, None] + e[None, None, :]
-        self.lam_E, self.smooth_E = float(lam_E), float(smooth_E)
-        self.seconds = 0.0
+        self.lam_E, self.smooth_E, self.rows = float(lam_E), float(smooth_E), rows
+        self.last = None
+        self.seconds, self.iters = 0.0, []
+
+    def _A0inv(self, r, lam):                                                  # the whole grid's operator, exactly
+        Q = self.Q
+        x = torch.einsum('ai,ajk->ijk', Q, r)                                  # Q^T along each axis
+        x = torch.einsum('bj,ibk->ijk', Q, x)
+        x = torch.einsum('ck,ijc->ijk', Q, x)
+        x /= 2 * self.lam_E + self.smooth_E * self.ksum + lam
+        x = torch.einsum('ia,ajk->ijk', Q, x)                                  # Q along each axis
+        x = torch.einsum('jb,ibk->ijk', Q, x)
+        return torch.einsum('kc,ijc->ijk', Q, x)
+
+    def _A(self, x, lam):
+        out = (2 * self.lam_E + lam) * x
+        for d, w in enumerate(self.rows):
+            df = x.diff(dim=d, n=2).mul_(w)
+            m = df.shape[d]
+            out.narrow(d, 0, m).add_(df, alpha=self.smooth_E)
+            out.narrow(d, 1, m).add_(df, alpha=-2 * self.smooth_E)
+            out.narrow(d, 2, m).add_(df, alpha=self.smooth_E)
+        return out
 
     def __call__(self, v, lam):
         t0 = _now()
-        Q = self.Q
-        vh = torch.einsum('ai,ajkc->ijkc', Q, v)                                # Q^T along each axis
-        vh = torch.einsum('bj,ibkc->ijkc', Q, vh)
-        vh = torch.einsum('ck,ijcl->ijkl', Q, vh)
-        xh = lam * vh / (2 * self.lam_E + self.smooth_E * self.ksum + lam)[..., None]
-        out = torch.einsum('ia,ajkc->ijkc', Q, xh)                              # Q along each axis
-        out = torch.einsum('jb,ibkc->ijkc', Q, out)
-        out = torch.einsum('kc,ijcl->ijkl', Q, out)
+        out = torch.empty_like(v)
+        for c in range(v.shape[-1]):
+            b = lam * v[..., c]
+            x = self.last[..., c].clone() if self.last is not None else self._A0inv(b, lam)
+            r = b - self._A(x, lam)
+            tol2 = self.RTOL ** 2 * float((b * b).sum())
+            z = self._A0inv(r, lam); p = z.clone(); rz = float((r * z).sum()); k = 0
+            while k < self.MAXITER and float((r * r).sum()) > tol2:
+                Ap = self._A(p, lam)
+                a = rz / float((p * Ap).sum())
+                x.add_(p, alpha=a); r.sub_(Ap, alpha=a)
+                z = self._A0inv(r, lam); rz_new = float((r * z).sum())
+                p.mul_(rz_new / rz).add_(z); rz, k = rz_new, k + 1
+            out[..., c] = x
+            self.iters.append(k)
+        self.last = out
         self.seconds += _now() - t0
         return out
 
@@ -404,7 +440,7 @@ class MaceVCD:
         self.data = DataAgentVCD(ops, objective.w_ray, n, sweeps=sweeps)
         self.mu_V, self.mu_E = mu_V, mu_E
         self.dens = DensityAgent(n, float(objective.sigma_V[0]), objective.voxel_scale, iters=dens_iters, dev=dev)
-        self.strain = StrainAgent(n, objective.lam_E, objective.smooth_E, dev)
+        self.strain = StrainAgent(n, objective.lam_E, objective.smooth_E, objective.strain_rows, dev)
         self.cons = ConstraintAgent(con)
         self.log = log
         self.W = None
@@ -624,7 +660,8 @@ class MaceVCD:
                        gpu_peak_GB=round(torch.cuda.max_memory_allocated() / 1e9, 3),
                        agent_seconds=dict(data=round(self.data.seconds, 1), density=round(self.dens.seconds, 2),
                                           strain=round(self.strain.seconds, 2), constraint=round(self.cons.seconds, 1)),
-                       proj_iters=float(np.mean(self.cons.iters[-max(mace_its - self.history[-1]["mace"], 1):])))
+                       proj_iters=float(np.mean(self.cons.iters[-max(mace_its - self.history[-1]["mace"], 1):])),
+                       strain_iters=float(np.mean(self.strain.iters[-6 * max(mace_its - self.history[-1]["mace"], 1):])))
             self.history.append(rec)
             self.log(rec)
             t1 = _now()

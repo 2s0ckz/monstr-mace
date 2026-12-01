@@ -14,8 +14,8 @@
 | U_p = Σ_j a_pj V_j (w_p · E_j) | the projected strain times iron (bilinear in V and E) |
 | D(V, E) = Σ_p d_p(W_p, U_p) | the deviance: the Poisson likelihood of the raw counts under Harel's Bragg-edge model, its global parameters frozen after the calibration |
 | h_V(V) | Harel's q-GGMRF density prior over 6-neighbour pairs (p = 2, q = 1.2, T = 1, σ = 0.2 × the median density) |
-| h_E(E) | λ_E ‖E‖² + (s_E/2) Σ_axes ‖D₂E‖², D₂ second differences; λ_E = 0.5/0.01², s_E = 1/(3.8×10⁻⁴)² |
-| S | {E : E = 0 off the support, G E = 0}: MONSTR's centred-difference equilibrium on the eroded support and traction-free boundary voxels (isotropic, ν = 0.29) |
+| h_E(E) | λ_E ‖E‖² + (s_E/2) Σ_axes ‖D₂E‖², D₂ second differences whose three voxels are all in the support (E is zero off it, so a difference across the surface would pull the surface layer's strain to zero); λ_E = 0.5/0.01², s_E = 1/(3.8×10⁻⁴)² |
+| S | {E : E = 0 off the support, G E = 0}: MONSTR's centred-difference equilibrium on the eroded support and traction-free boundary voxels (isotropic, ν = 0.29), and zero mean strain (each component's sum over the support): with no external load the mean stress is zero, which the continuum's equilibrium implies but MONSTR's discrete equations do not |
 
 **minimize f(V, E) = D(V, E) + h_V(V) + h_E(E) subject to V ≥ 0 and E ∈ S.**
 
@@ -44,7 +44,7 @@ with Levenberg–Marquardt damping γ (10⁻³ at the start, ÷3 after an accept
 |---|---|---|
 | data | V and E | the prox of Q: block-Jacobi preconditioned conjugate directions with the 7×7 per-voxel blocks H_j = Σ_p B_pjᵀ ℐ_p B_pj (inverted with the prox and damping diagonals), 2 updates per call |
 | density | V | the prox of h_V + (V ≥ 0): red-black coordinate descent on the q-GGMRF's majorizer, clipped at 0, 2 sweeps per call |
-| strain | E | the prox of h_E, exactly, in the eigenbasis of the second-difference operator |
+| strain | E | the prox of h_E by conjugate gradients, preconditioned by the whole grid's second-difference operator solved exactly in its eigenbasis, warm-started |
 | constraint | E | the Euclidean projection P_S(v) = v − Gᵀz*, (GGᵀ)z* = Gv by CG with an FFT preconditioner on the support's bounding box, warm-started from the previous call's dual |
 
 Weights μ_V = (½, ½) (data, density) and μ_E = (⅓, ⅓, ⅓) (data, strain, constraint). Metrics: Λ_V = 16 × the data's

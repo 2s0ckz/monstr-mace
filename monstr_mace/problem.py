@@ -309,9 +309,12 @@ def fast_operators(st):
 
 def make_objective(st, V, E):
     """The objective f = D + h_V + h_E at (V (n, n, n, 1), E (n, n, n, 1, 6)), with the fit's prior settings: the
-    quadratic second-difference strain smoothness prior (Harel's scale for order 2) and the density prior."""
-    return TomoObjective(st["fit"], st["proj"], V, E, weights=st["w"], support=False, smooth_sd=tomo.STRAIN_SMOOTH2_SD,
-                         smooth_order=2, strain_prior="quadratic", density_smooth=True)
+    quadratic second-difference strain smoothness prior (Harel's scale for order 2) over the difference rows inside
+    the support, and the density prior."""
+    o = TomoObjective(st["fit"], st["proj"], V, E, weights=st["w"], support=False, smooth_sd=tomo.STRAIN_SMOOTH2_SD,
+                      smooth_order=2, strain_prior="quadratic", density_smooth=True)
+    o.set_support(st["mask_b"])
+    return o
 
 
 def ray_entries(proj, chunk_points=2.5e5):

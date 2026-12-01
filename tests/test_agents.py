@@ -60,18 +60,24 @@ def test_data_agent_reaches_its_minimizer():
 
 
 def test_strain_agent_is_exact():
-    n, lam_E, smooth_E, lam = 6, 0.3, 0.7, 2.0
+    """The prox against a dense solve, with the prior's rows restricted to an irregular support."""
+    n, lam_E, smooth_E, lam = 8, 0.3, 0.7, 2.0
     torch.manual_seed(1)
     v = torch.randn(n, n, n, 6, device="cuda")
-    out = StrainAgent(n, lam_E, smooth_E, "cuda")(v, lam)
+    mask = torch.zeros(n, n, n, dtype=torch.bool, device="cuda")
+    mask[1:7, 1:6, 2:8] = True
+    mask[1, 1, 2] = mask[6, 5, 7] = False
+    rows = [(mask.narrow(d, 0, n - 2) & mask.narrow(d, 1, n - 2) & mask.narrow(d, 2, n - 2)).float() for d in range(3)]
+    out = StrainAgent(n, lam_E, smooth_E, rows, "cuda")(v, lam)
     D2 = np.zeros((n - 2, n))
     for i in range(n - 2):
         D2[i, i:i + 3] = (1.0, -2.0, 1.0)
-    K1, I = D2.T @ D2, np.eye(n)
-    K = np.kron(np.kron(K1, I), I) + np.kron(np.kron(I, K1), I) + np.kron(np.kron(I, I), K1)
+    I = np.eye(n)
+    Ds = [np.kron(np.kron(D2, I), I), np.kron(np.kron(I, D2), I), np.kron(np.kron(I, I), D2)]
+    K = sum(D.T @ (rows[d].cpu().numpy().reshape(-1, 1) * D) for d, D in enumerate(Ds))
     A = (2 * lam_E + lam) * np.eye(n ** 3) + smooth_E * K
     ref = np.linalg.solve(A, lam * v.cpu().double().numpy().reshape(n ** 3, 6)).reshape(n, n, n, 6)
-    assert np.abs(out.cpu().numpy() - ref).max() < 1e-5 * np.abs(ref).max()
+    assert np.abs(out.cpu().numpy() - ref).max() < 1e-4 * np.abs(ref).max()
 
 
 def test_density_agent():

@@ -18,8 +18,8 @@ def _setup():
 
 
 def _residual(con, E):                                                       # ||G E|| / (||G|| ||E||)
-    eq, tr = con.G(con.crop(E.permute(3, 2, 0, 1)) * con.M)
-    return float(torch.sqrt((eq ** 2).sum() + (tr ** 2).sum()) / (con.gain * E.norm()))
+    r = con.G(con.crop(E.permute(3, 2, 0, 1)) * con.M)
+    return float(torch.sqrt(sum((x ** 2).sum() for x in r)) / (con.gain * E.norm()))
 
 
 def test_feasible_and_zero_off_support():
@@ -28,6 +28,8 @@ def test_feasible_and_zero_off_support():
     assert 0 < k < con.maxiter
     assert float(p[~mask_b].abs().max()) == 0.0
     assert _residual(con, p) < 1e-5
+    mean = p[mask_b].double().mean(0)                                          # each component's mean is zero
+    assert float(mean.abs().max()) < 1e-5 * float(p[mask_b].double().square().mean().sqrt())
 
 
 def test_idempotent_and_orthogonal():

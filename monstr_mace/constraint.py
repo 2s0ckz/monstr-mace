@@ -1,10 +1,15 @@
 """This module holds the hard mechanics constraint on the strain and its Euclidean projection.
 
-The constraint set is S = {eps : eps = 0 outside the support M, G eps = 0}, with G = R C.  G is MONSTR's
-centred-difference equilibrium on the eroded support M_I plus the traction rows T_i C at the boundary voxels
-(isotropic stiffness C with Poisson ratio NU; C, M_I and T_i from MONSTR's own helpers).  Nothing is assembled or
-factored: G and G^T are computed by shifted slices, and the projection P_S(v) = v - G^T z with (G G^T) z = G v solves
-for the dual z by preconditioned conjugate gradients on the GPU.
+The constraint set is S = {eps : eps = 0 outside the support M, G eps = 0}.  G has three blocks of rows:
+  - MONSTR's centred-difference equilibrium R C on the eroded support M_I,
+  - the traction rows T_i C at the boundary voxels (isotropic stiffness C with Poisson ratio NU; C, M_I and T_i from
+    MONSTR's own helpers),
+  - zero mean strain: each component's sum over M.  A body with no external load has zero mean stress (the volume
+    integral of the stress equals a surface integral of the surface forces, which are zero), so with one stiffness its
+    mean strain is zero.  The continuum's equilibrium and free surfaces imply this, but MONSTR's discrete equations
+    do not (their solutions have means of about 100 microstrain), so it is imposed explicitly.
+Nothing is assembled or factored: G and G^T are computed by shifted slices and sums, and the projection
+P_S(v) = v - G^T z with (G G^T) z = G v solves for the dual z by preconditioned conjugate gradients on the GPU.
 """
 import numpy as np
 import torch
@@ -20,7 +25,8 @@ class Constraints:
     preconditioner inverts the equilibrium block of G G^T through its Fourier symbol: on M_I that block is a
     constant-coefficient 3 x 3 convolution, whose symbol S(k) C^2 S(k)^T is regularized by fft_eps times its mean
     diagonal (the symbol vanishes at the 8 checkerboard frequencies).  The traction block is preconditioned by its
-    diagonal.
+    diagonal, and so is the mean block: its rows are scaled to the norm of the other rows (~||G||), so its diagonal
+    is ||G||^2.
 
     Everything (G, G^T, the preconditioner, the CG vectors) lives on the support's bounding box plus BOX_MARGIN voxels.
     crop and uncrop map volumes (6, ...) to and from the box.  The set is the same as on the whole grid, because
@@ -64,6 +70,7 @@ class Constraints:
         # an equilibrium row meets each of its six neighbours through one stress component, 0.5 C[c, :]
         dinv_eq = 1.0 / t([sum(0.5 * (C[c] ** 2).sum() for c, _ in self.TERMS[i]) for i in range(3)])
         self.gain = max(float((1.0 / dinv_eq).max()), float(tr2.max())) ** 0.5     # ~ ||G||
+        self.mean_scale = self.gain / float(self.M.sum()) ** 0.5                   # a mean row: this times 1 on M
         k = [2 * np.pi * np.fft.fftfreq(m) for m in n[:2]] + [2 * np.pi * np.fft.rfftfreq(n[2])]
         sn = [np.sin(x) for x in np.meshgrid(*k, indexing="ij")]
         S = np.zeros(sn[0].shape + (3, 6))
@@ -90,7 +97,7 @@ class Constraints:
         s[:3] += (0.5 * self.q) * (x[0] + x[1] + x[2])
         return s
 
-    def G(self, eps):                           # (6, box) -> ((3, box) on M_I, (B, 3))
+    def G(self, eps):                           # (6, box), zero off M -> ((3, box) on M_I, (B, 3), (6,))
         s = self._half_C(eps)
         eq = torch.zeros((3,) + eps.shape[1:], device=eps.device, dtype=eps.dtype)
         for i in range(3):
@@ -100,7 +107,8 @@ class Constraints:
                 eq[i].narrow(ax, 1, m - 1).sub_(s[c].narrow(ax, 0, m - 1))
         del s
         tr = torch.einsum("bil,lb->bi", self.TC, eps[(slice(None),) + self.b])
-        return eq.mul_(self.MI), tr
+        mean = self.mean_scale * eps.sum((1, 2, 3))
+        return eq.mul_(self.MI), tr, mean
 
     def GT(self, z):
         m3 = z[0] * self.MI
@@ -114,6 +122,7 @@ class Constraints:
         out = self._half_C(tau)
         del tau
         out[(slice(None),) + self.b] += torch.einsum("bil,bi->lb", self.TC, z[1])
+        out += (self.mean_scale * z[2])[:, None, None, None]
         return out.mul_(self.M)
 
     def prec(self, r):
@@ -123,7 +132,8 @@ class Constraints:
             torch.mul(f[i], a[d], out=o[i])                                         # o_i = sum_j Ainv_ij f_j
             o[i].addcmul_(f[j1], a[o1]).addcmul_(f[j2], a[o2])
         del f
-        return torch.fft.irfftn(torch.view_as_complex(o), s=r[0].shape[1:], dim=(1, 2, 3)).mul_(self.MI), r[1] * self.dinv_tr
+        return (torch.fft.irfftn(torch.view_as_complex(o), s=r[0].shape[1:], dim=(1, 2, 3)).mul_(self.MI),
+                r[1] * self.dinv_tr, r[2] / self.gain ** 2)
 
     def project(self, v, z=None):
         """This method projects a strain field onto S.
@@ -140,7 +150,7 @@ class Constraints:
         """
         eps = self.crop(v.permute(3, 2, 0, 1)).to(self.dtype) * self.M              # branch (y, x, z, 6) -> (6, z, y, x)
         r = self.G(eps)                                                             # the residual, from rhs = G eps
-        dot = lambda u, w: (u[0] * w[0]).sum(dtype=torch.float64) + (u[1] * w[1]).sum(dtype=torch.float64)
+        dot = lambda u, w: sum((a * b).sum(dtype=torch.float64) for a, b in zip(u, w))
         # relative to G eps, with a floor relative to eps itself: an input that is already nearly feasible would
         # otherwise ask CG to go below single precision's rounding, where it wanders
         e2 = sum(float((eps[c] * eps[c]).sum(dtype=torch.float64)) for c in range(eps.shape[0]))

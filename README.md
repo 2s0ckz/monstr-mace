@@ -5,8 +5,8 @@ data (VENUS, IPTS-37480).
 
 The reconstruction finds the iron density V and the six-component strain E on a voxel grid. It maximizes the Poisson
 likelihood of the raw spectral counts (Harel's Bragg-edge model from `mbirtorch.hsnt.strain`) plus a density prior and a
-strain prior. The strain must satisfy equilibrium inside the sample and be traction-free on its faces (MONSTR's
-constraint). The solver is an outer Gauss–Newton loop whose subproblems are solved by MACE with four agents: a data agent
+strain prior. The strain must satisfy equilibrium inside the sample, be traction-free on its faces (MONSTR's
+constraint) and have zero mean (an unloaded body's mean stress is zero). The solver is an outer Gauss–Newton loop whose subproblems are solved by MACE with four agents: a data agent
 (block-Jacobi conjugate directions), a density-prior agent, a strain-prior agent and the constraint's projection. See
 [docs/algorithm.md](docs/algorithm.md).
 
