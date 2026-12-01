@@ -1,52 +1,79 @@
-"""The projection onto the constraint set is feasible, idempotent and orthogonal, and a warm start gives the same
-result."""
+"""The staggered grid and the constraint: the operators are adjoint pairs and form an exact complex, G is the discrete
+principle of virtual work, the projection is feasible, idempotent and orthogonal with zero mean stress and an exact
+warm start, and the incompatibility's inside rows characterize compatibility exactly (the discrete Saint-Venant
+theorem)."""
 import numpy as np
 import torch
 
-from monstr_mace.constraint import NU, Constraints
+from monstr_mace.constraint import Constraints
+from monstr_mace.staggered import NORM_W, inc, inc_rows, inc_T, symgrad, to_centres, to_centres_T
 
-N = 16
+DEV = "cuda"
 
 
-def _setup():
-    mask = np.zeros((N, N, N), bool)
-    mask[3:13, 4:12, 3:12] = True                                             # a box, MONSTR frame (z, y, x)
-    con = Constraints(mask, NU, "cuda")
+def box(n, lo, hi):
+    """Stiffness weights: 1 on a box (sides hi - lo, hi - lo - 1, hi - lo), 0 elsewhere."""
+    w = torch.zeros(n, n, n, device=DEV)
+    w[lo:hi, lo:hi - 1, lo + 1:hi] = 1.0
+    return w
+
+
+def dense(op, shape):
+    """The matrix of a linear map on fields of the given shape (float64, columns from unit vectors)."""
+    N = int(np.prod(shape))
+    eye = torch.eye(N, dtype=torch.float64, device=DEV)
+    return torch.stack([op(eye[j].reshape(shape)).reshape(-1) for j in range(N)], 1)
+
+
+def _ip(a, b):
+    return float((a.double() * b.double()).sum())
+
+
+def test_adjoints_exact_complex_and_virtual_work():
+    n = 10
     torch.manual_seed(0)
-    v, w = (torch.randn(N, N, N, 6, device="cuda") * 1e-3 for _ in range(2))
-    return con, torch.as_tensor(mask.transpose(1, 2, 0), device="cuda"), v, w
+    con = Constraints(box(n, 2, 8) * (0.5 + 0.5 * torch.rand(n, n, n, device=DEV)), DEV)
+    E, Z = torch.randn(6, n, n, n, device=DEV), torch.randn(6, n, n, n, device=DEV)
+    f, u = torch.randn(3, n, n, n, device=DEV), torch.randn(3, n, n, n, device=DEV)
+    for a, b, ta, tb in [(inc(E), Z, E, inc_T(Z)), (to_centres(E), Z, E, to_centres_T(Z)), (con.G(E), f, E, con.GT(f))]:
+        assert abs(_ip(a, b) - _ip(ta, tb)) < 1e-4 * float(a.norm() * b.norm())
+    assert float(inc(symgrad(u)).abs().max()) < 1e-4 * float(u.abs().max())      # inc symgrad = 0 (float32 rounding)
+    # virtual work: <G E, u> = -sum_c NORM_W_c <w C E, symgrad u>_c (a shear is two tensor entries)
+    S = con.wl * con._C(E)
+    W = torch.tensor(NORM_W, device=DEV)[:, None, None, None]
+    assert abs(_ip(con.G(E), u) + _ip(W * S, symgrad(u))) < 1e-4 * abs(_ip(con.G(E), u))
 
 
-def _residual(con, E):                                                       # ||G E|| / (||G|| ||E||)
-    r = con.G(con.crop(E.permute(3, 2, 0, 1)) * con.M)
-    return float(torch.sqrt(sum((x ** 2).sum() for x in r)) / (con.gain * E.norm()))
-
-
-def test_feasible_and_zero_off_support():
-    con, mask_b, v, _ = _setup()
-    p, _, k = con.project(v)
+def test_projection():
+    n = 16
+    torch.manual_seed(1)
+    con = Constraints(box(n, 3, 13), DEV)
+    v, q0 = (1e-3 * torch.randn(6, n, n, n, device=DEV) for _ in range(2))
+    p, z, k = con.project(v)
     assert 0 < k < con.maxiter
-    assert float(p[~mask_b].abs().max()) == 0.0
-    assert _residual(con, p) < 1e-5
-    mean = p[mask_b].double().mean(0)                                          # each component's mean is zero
-    assert float(mean.abs().max()) < 1e-5 * float(p[mask_b].double().square().mean().sqrt())
-
-
-def test_idempotent_and_orthogonal():
-    con, _, v, w = _setup()
-    p, _, _ = con.project(v)
+    assert float(p[con.M == 0].abs().max()) == 0.0
+    assert float(con.G(p).norm()) < 1e-5 * con.gain * float(p.norm())
+    S = (con.wl * con._C(p)).double()                                          # zero mean stress, with no rows of its own
+    assert float(S.sum((1, 2, 3)).abs().max()) < 1e-4 * float(S.abs().sum((1, 2, 3)).max())
     pp, _, _ = con.project(p)
     assert float((pp - p).norm() / p.norm()) < 1e-4
-    q, _, _ = con.project(w)                                                   # v - P v is orthogonal to S
-    assert abs(float(((v - p).double() * q.double()).sum())) < 1e-4 * float(v.norm() * q.norm())
+    q, _, _ = con.project(q0)                                                  # v - P v is orthogonal to S
+    assert abs(_ip(v - p, q)) < 1e-4 * float(v.norm() * q.norm())
+    again, _, k_again = con.project(v, z)                                      # from its own dual: nothing to do
+    assert k_again <= 1 and float((again - p).norm() / p.norm()) < 1e-4
 
 
-def test_warm_start():
-    con, _, v, w = _setup()
-    _, z, _ = con.project(w)
-    cold, _, k_cold = con.project(v)
-    warm, _, k_warm = con.project(v, tuple(x.clone() for x in z))
-    assert float((warm - cold).norm() / cold.norm()) < 1e-4
-    _, z_v, _ = con.project(v)
-    again, _, k_again = con.project(v, z_v)                                    # from its own dual: nothing to do
-    assert k_again <= 1 and float((again - cold).norm() / cold.norm()) < 1e-4
+def test_inside_rows_are_exactly_compatibility():
+    """On a simply connected support the strains that the inside rows' incompatibility annihilates are exactly those of
+    a displacement (dim kernel = rank of symgrad there), and no strain in equilibrium escapes the prior."""
+    n = 8
+    con = Constraints(box(n, 2, 7), DEV)
+    act = con.M.reshape(-1) > 0
+    Inc = dense(lambda e: inc(e), (6, n, n, n))
+    rows = (inc_rows(con.M).reshape(-1) > 0) & (Inc.abs().sum(1) > 0)
+    assert float(Inc[rows][:, ~act].abs().max()) == 0                          # no row reads a strain off the material
+    rank = lambda A: int(torch.linalg.matrix_rank(A, atol=1e-9))
+    compatible = rank(dense(lambda u: symgrad(u), (3, n, n, n))[act])
+    assert int(act.sum()) - rank(Inc[rows][:, act]) == compatible
+    G = dense(lambda e: con.G(e.float() * con.M).double(), (6, n, n, n))[:, act]
+    assert rank(torch.cat([Inc[rows][:, act], G])) == int(act.sum())

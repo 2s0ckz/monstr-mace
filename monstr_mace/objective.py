@@ -1,10 +1,10 @@
 """This module holds the objective of the strain fit: Harel's TomoFit (mbirtorch.hsnt.strain.tomo) with fewer arrays
 alive.
 
-The objective is f(V, E) = D(V, E) + h_V(V) + h_E(E): the deviance of all kept rays plus the density and strain priors
-(TomoFit.data_loss + prior).  The arithmetic is Harel's.  What changes is only what is kept alive:
-  - the prior's strain terms are summed one strain component at a time (Harel's makes float64 copies of all six
-    components' differences at once);
+It gives the solver (mace.MaceVCD) the deviance D(V, E) of all kept rays at the strain on the cells (TomoFit.data_loss),
+the rays' gradient and Fisher information, the density prior h_V and the strain prior's strengths (lam_E, smooth_E);
+the strain prior itself is the solver's (mace.StrainAgent).  The arithmetic is Harel's.  What changes is only what is
+kept alive:
   - the projections fill one buffer in the projector's own layout instead of a concatenation and its permuted copy,
     and on a SlabProjector or FusedProjector they skip the strain channels whose view weights are all zero;
   - density_step keeps each trial's loss, not its volumes, and frees the back projections once used.
@@ -99,41 +99,6 @@ class TomoObjective(tomo.TomoFit):
                 return l0 - l_best
             self.damp *= 10
         return 0.0
-
-    strain_rows = None                     # per axis, the difference rows inside the support (set_support)
-
-    def set_support(self, mask):
-        """The strain smoothness prior keeps only the difference rows whose voxels are all in the support mask
-        (n, n, n), as float masks per axis.  The strain is zero off the support (the constraint), so a row that crosses
-        the surface would measure the jump to that zero and pull the surface layer's strain, all of it, towards 0: on
-        a phantom with known strain this suppressed the stress along the faces to a fifth of the truth and raised the
-        strain error from 82 to 219 microstrain RMS."""
-        m = mask.float()
-        self.strain_rows = [m.narrow(d, 0, m.shape[d] - 2) * m.narrow(d, 1, m.shape[d] - 2) * m.narrow(d, 2, m.shape[d] - 2)
-                            for d in range(3)]
-
-    def _strain_prior_value(self, E):
-        """Harel's value of the strain smoothness prior, one strain component at a time; the same sums in another
-        order, over the difference rows inside the support (set_support)."""
-        s = getattr(self, 'prior_scale', None)
-        per = lambda t: (t.sum((0, 1, 2, 4)) * s.double()).sum() if s is not None else t.sum()
-        quad = getattr(self, 'strain_prior', 'quadratic') == 'quadratic' or self.smooth_sd is None
-        tot = 0.0
-        for c in range(E.shape[-1]):
-            for d in range(3):
-                x = self._sdiff(E[..., c:c + 1], d).double()
-                if self.strain_rows is not None:                                # (the setup's objective has no support)
-                    x = x * self.strain_rows[d][..., None, None]
-                tot += float(per(x ** 2)) if quad else float(per(self._qggmrf_rho(x, float(self.smooth_sd))))
-        return 0.5 * self.smooth_E * tot if quad else self._smooth_vs() * tot
-
-    def prior(self, V, E, mask=None):
-        """Harel's prior value (without the equilibrium prior, which the fit does not use), the ridge one strain
-        component at a time."""
-        assert self.elastic is None, "the equilibrium prior is not covered"
-        s = getattr(self, 'prior_scale', None)
-        ridge = sum(float((E[..., c].double() ** 2 * (1.0 if s is None else s.double())).sum()) for c in range(E.shape[-1]))
-        return self.lam_E * ridge + self._strain_prior_value(E) + self._dens_prior_value(V)
 
     # ---- projections without the copies of the stacked volumes (the projector's sampler layout is (1, Q, z, y, x); the
     # branch's volumes are (y, x, z, ...): forward fills one sampler-layout buffer instead of a concatenation and its

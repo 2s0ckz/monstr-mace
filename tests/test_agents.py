@@ -1,19 +1,22 @@
-"""The MACE agents solve their proximal problems: the data agent reaches the exact minimizer of its quadratic (checked
-against a dense solve on a small problem), the strain agent's eigenbasis solve equals a dense solve, and the density
-agent's output is nonnegative and tends to its input as the proximal weight grows."""
-import numpy as np
+"""The MACE agents solve their proximal problems: the data agent reaches the exact minimizer of its quadratic and the
+strain agent's preconditioned CG the exact prox (both checked against dense solves on small problems), and the
+density agent's output is nonnegative and tends to its input as the proximal weight grows."""
 import torch
 
+from monstr_mace.constraint import Constraints
 from monstr_mace.mace import DataAgentVCD, DensityAgent, ProjectorOps, StrainAgent
 from monstr_mace.problem import ray_entries
+from monstr_mace.staggered import inc, inc_T, to_centres
 
 from conftest import make_projectors
+from test_constraint import box, dense
 
 N_DATA = 6                                 # the data agent's test volume (7 N^3 unknowns, solved densely)
 
 
 def _dense_B(fused, w, V0, E0):
-    """The data agent's linear map B: x = (V_j, E_j) per voxel (7 N^3, voxel-major) -> (W_p, U_p) (2 P, ray-major)."""
+    """The data's linear map: x = (V_j, E_j at the cell) per voxel (7 N^3, voxel-major) -> (W_p, U_p) (2 P, ray-major),
+    linearized at V0 (n, n, n), E0 at the cells (n, n, n, 6)."""
     n, P = fused.n, fused.V
     A = torch.zeros(P, n ** 3, dtype=torch.float64, device="cuda")
     for r, v, a in ray_entries(fused):
@@ -28,29 +31,37 @@ def _dense_B(fused, w, V0, E0):
 
 
 def test_data_agent_reaches_its_minimizer():
-    _, _, _, fused = make_projectors(N_DATA, views=6)
-    n, P = N_DATA, fused.V
+    """The agent's point against a dense solve of its quadratic; the data see the strain at the cells, so its B is
+    _dense_B (I (+) to_centres)."""
+    n = N_DATA
+    _, _, _, fused = make_projectors(n, views=6)
+    P, N = fused.V, n ** 3
     torch.manual_seed(0)
     w = torch.as_tensor(fused.weights(), device="cuda", dtype=torch.float32)
     V0 = 0.5 + torch.rand(n, n, n, device="cuda")
-    E0 = 1e-3 * torch.randn(n, n, n, 6, device="cuda")
+    E0 = 1e-3 * torch.randn(6, n, n, n, device="cuda")
     g = torch.randn(P, 2, device="cuda")
     L = torch.randn(P, 2, 2, device="cuda")
     F = L @ L.transpose(1, 2) + 0.1 * torch.eye(2, device="cuda")
     lamV, lamE, damp = 0.5 + torch.rand(n, n, n, device="cuda"), 2.0, 0.1
     vV, vE = V0 + 0.1 * torch.randn_like(V0), E0 + 1e-3 * torch.randn_like(E0)
-    agent = DataAgentVCD(ProjectorOps(fused), w, n, sweeps=400)
+    agent = DataAgentVCD(ProjectorOps(fused), w, n, sweeps=600)
     agent.relinearize(V0, E0, g.clone(), F)                                     # (the agent keeps g and updates it)
-    Hd = agent.Hd.reshape(-1).double()
+    Hd = torch.cat([agent.HdV.reshape(-1), agent.HdE.reshape(-1)]).double()
     agent.set_prox(lamV, lamE, damp)
     xV, xE = agent(vV, vE)
-    x = torch.cat([xV[..., None], xE], -1).reshape(-1).double()
-    # the exact minimizer of g.B(x - x0) + (x - x0)^T B^T F B (x - x0) / 2 + prox + damping
-    B = _dense_B(fused, w, V0, E0)
+    x = torch.cat([xV.reshape(-1), xE.reshape(-1)]).double()
+    # x = (V (N), E staggered (6 N)) -> per voxel (V_j, E_j at the cell)
+    Tc = dense(lambda e: to_centres(e), (6, n, n, n))
+    M = torch.zeros(7 * N, 7 * N, dtype=torch.float64, device="cuda")
+    M[0::7, :N] = torch.eye(N, dtype=torch.float64, device="cuda")
+    for c in range(6):
+        M[1 + c::7, N:] = Tc[c * N:(c + 1) * N]
+    B = _dense_B(fused, w, V0, to_centres(E0).permute(1, 2, 3, 0)) @ M
     Fb = torch.block_diag(*F.double())
-    lam = torch.cat([lamV[..., None], torch.full_like(E0, lamE)], -1).reshape(-1).double()
-    x0 = torch.cat([V0[..., None], E0], -1).reshape(-1).double()
-    v = torch.cat([vV[..., None], vE], -1).reshape(-1).double()
+    lam = torch.cat([lamV.reshape(-1), torch.full((6 * N,), lamE, device="cuda")]).double()
+    x0 = torch.cat([V0.reshape(-1), E0.reshape(-1)]).double()
+    v = torch.cat([vV.reshape(-1), vE.reshape(-1)]).double()
     H = B.T @ Fb @ B + torch.diag(lam + damp * Hd)
     x_star = x0 + torch.linalg.solve(H, -(B.T @ g.double().reshape(-1)) - lam * (x0 - v))
     assert float((x - x_star).norm() / (x_star - x0).norm()) < 1e-3
@@ -60,24 +71,17 @@ def test_data_agent_reaches_its_minimizer():
 
 
 def test_strain_agent_is_exact():
-    """The prox against a dense solve, with the prior's rows restricted to an irregular support."""
-    n, lam_E, smooth_E, lam = 8, 0.3, 0.7, 2.0
+    """The prox against a dense solve, with the incompatibility's rows inside a box."""
+    n, s, lam_E, lam = 8, 0.7, 0.3, 2.0
     torch.manual_seed(1)
-    v = torch.randn(n, n, n, 6, device="cuda")
-    mask = torch.zeros(n, n, n, dtype=torch.bool, device="cuda")
-    mask[1:7, 1:6, 2:8] = True
-    mask[1, 1, 2] = mask[6, 5, 7] = False
-    rows = [(mask.narrow(d, 0, n - 2) & mask.narrow(d, 1, n - 2) & mask.narrow(d, 2, n - 2)).float() for d in range(3)]
-    out = StrainAgent(n, lam_E, smooth_E, rows, "cuda")(v, lam)
-    D2 = np.zeros((n - 2, n))
-    for i in range(n - 2):
-        D2[i, i:i + 3] = (1.0, -2.0, 1.0)
-    I = np.eye(n)
-    Ds = [np.kron(np.kron(D2, I), I), np.kron(np.kron(I, D2), I), np.kron(np.kron(I, I), D2)]
-    K = sum(D.T @ (rows[d].cpu().numpy().reshape(-1, 1) * D) for d, D in enumerate(Ds))
-    A = (2 * lam_E + lam) * np.eye(n ** 3) + smooth_E * K
-    ref = np.linalg.solve(A, lam * v.cpu().double().numpy().reshape(n ** 3, 6)).reshape(n, n, n, 6)
-    assert np.abs(out.cpu().numpy() - ref).max() < 1e-4 * np.abs(ref).max()
+    agent = StrainAgent(Constraints(box(n, 1, 7), "cuda"), s, lam_E)
+    agent.RTOL = 1e-7
+    v = torch.randn(6, n, n, n, device="cuda")
+    out = agent(v, lam)
+    K = dense(lambda e: inc_T(inc(e) * agent.rows.double() * agent.W.double()), (6, n, n, n))
+    A = (2 * lam_E + lam) * torch.eye(6 * n ** 3, dtype=torch.float64, device="cuda") + s * K
+    ref = torch.linalg.solve(A, lam * v.double().reshape(-1)).reshape(6, n, n, n)
+    assert float((out.double() - ref).abs().max()) < 1e-4 * float(ref.abs().max())
 
 
 def test_density_agent():

@@ -43,7 +43,7 @@ def plot_central_slices(run, lim=1500.0):
     fig.colorbar(im, ax=ax[:, 1:], shrink=0.6, label="strain (µε)")
     fig.colorbar(im0, ax=ax[:, 0], shrink=0.6, label="density (fit units; scale: 1.5 x median inside)")
     h = res["mace"]["history"][-1]
-    fig.suptitle(f"{os.path.basename(os.path.normpath(run))}: {n}³, {vox:.3f} mm voxels, MACE-VCD, {h['outer']} outer "
+    fig.suptitle(f"{os.path.basename(os.path.normpath(run))}: {n}³, {vox:.3f} mm voxels, MACE, {h['outer']} outer "
                  f"steps, {h['seconds']:,.0f} s", fontsize=12)
     out = os.path.join(run, "strain_central_slices.png")
     fig.savefig(out, dpi=90)

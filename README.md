@@ -5,28 +5,31 @@ data (VENUS, IPTS-37480).
 
 The reconstruction finds the iron density V and the six-component strain E on a voxel grid. It maximizes the Poisson
 likelihood of the raw spectral counts (Harel's Bragg-edge model from `mbirtorch.hsnt.strain`) plus a density prior and a
-strain prior. The strain must satisfy equilibrium inside the sample, be traction-free on its faces (MONSTR's
-constraint) and have zero mean (an unloaded body's mean stress is zero). The solver is an outer Gauss–Newton loop whose subproblems are solved by MACE with four agents: a data agent
-(block-Jacobi conjugate directions), a density-prior agent, a strain-prior agent and the constraint's projection. See
-[docs/algorithm.md](docs/algorithm.md).
+strain prior, subject to a hard mechanics constraint. The solver is an outer Gauss–Newton loop whose subproblems are
+solved by MACE with four agents: a data agent (block-Jacobi conjugate directions), a density-prior agent, a
+strain-prior agent and the constraint's projection. See [docs/algorithm.md](docs/algorithm.md).
 
-At 512³ (a 384³ crop, 23 M rays) one run takes 49 min on one H100 after a cached one-hour setup, with a 64 GB memory
-peak.
+The strain lives on a staggered grid: normal strains at the voxel centres, shears on the voxel edges. Equilibrium is
+the discrete principle of virtual work at the voxel faces, with each voxel's stiffness weighted by its fraction inside
+the CT's support, so the free surface is traction-free without differencing the stress across it, and the mean stress
+is zero. The strain prior penalizes the incompatibility (the source of the residual stress) over the rows that lie
+inside the material.
+
+At 64³ one run takes about 2.5 min on a workstation GPU (RTX 3070). The setup at 512³ (a 384³ crop, 23 M rays) takes an
+hour once on an H100 and is cached.
 
 ## Installing
 
-The package needs PyTorch with CUDA, Triton, and two sibling repositories:
+The package needs PyTorch with CUDA, Triton, and the sibling repository `mbirtorch`, hsnt branch
+(`mbirtorch.hsnt.strain`: the spectral model and `TomoFit`).
 
-* `mbirtorch`, the hsnt branch (`mbirtorch.hsnt.strain`: the spectral model and `TomoFit`)
-* `monstr` (the constraint's stiffness, interior and traction helpers)
-
-With all three repositories checked out side by side, either put them on `PYTHONPATH`:
+With both repositories checked out side by side, either put them on `PYTHONPATH`:
 
 ```bash
-export PYTHONPATH="$PWD/monstr-mace:$PWD/mbirtorch-hsnt:$PWD/monstr"
+export PYTHONPATH="$PWD/monstr-mace:$PWD/mbirtorch-hsnt"
 ```
 
-or install this package without dependencies into an environment that already has the other two:
+or install this package without dependencies into an environment that already has `mbirtorch`:
 
 ```bash
 cd monstr-mace
@@ -70,7 +73,8 @@ sbatch --array=1 scripts/gautschi/run_mace.sbatch                   # 512^3
 | `monstr_mace/projectors.py`, `fused_projector.py` | the parallel-beam projectors (PyTorch, and Triton for the solve) |
 | `monstr_mace/objective.py` | the objective: deviance plus priors |
 | `monstr_mace/problem.py` | the setup: data, calibration, density, support |
-| `monstr_mace/constraint.py` | the mechanics constraint and its projection |
-| `monstr_mace/mace.py` | the solver |
+| `monstr_mace/staggered.py` | the staggered grid's difference operators (strain, incompatibility) |
+| `monstr_mace/constraint.py` | the mechanics constraint (virtual work at the faces) and its projection |
+| `monstr_mace/mace.py` | the solver and its agents (data, density, incompatibility prior, constraint) |
 | `scripts/` | the command-line steps and the Gautschi job scripts |
 | `tests/` | checks on small synthetic geometries (need a CUDA GPU): `python -m pytest tests` |

@@ -7,6 +7,7 @@ The modules, in the order the pipeline uses them:
   fused_projector the kept rays' projector as Triton kernels (FusedProjector)
   objective       the objective: deviance plus priors (TomoObjective)
   problem         the setup: data, calibration, density and support (setup)
+  staggered       the staggered grid's difference operators
   constraint      the mechanics constraint and its projection (Constraints)
   mace            the solver (MaceVCD)
   plotting        central slices of a result

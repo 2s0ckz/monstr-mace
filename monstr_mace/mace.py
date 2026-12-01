@@ -1,12 +1,14 @@
 """This module holds the solver: an outer Gauss-Newton loop around MACE with a VCD data agent and the hard mechanics
 constraint as its own agent.
 
-Unknowns x = (V, E): density V (N voxels, >= 0) and strain E (N x 6).  The MAP problem is
+Unknowns x = (V, E): density V (N cells, >= 0) and strain E on the staggered grid (staggered.py: normal components at
+the cells, shears on the edges; (6, n, n, n)).  The data see the strain at the cells, cells(E).  The MAP problem is
 
     min  D(V, E) + h_V(V) + h_E(E)    s.t.  V >= 0,  E in S
-    D    the deviance of all kept rays, a function of each ray's (W, U) = (A V, sum_c w_c A (V E_c))
-    h_V  Harel's q-GGMRF density prior (6-neighbour pairs);  h_E = lam_E ||E||^2 + smooth_E / 2 sum_d ||D2_d E||^2
-    S    {E = 0 off the support, G E = 0} (equilibrium and traction-free faces; constraint.Constraints)
+    D    the deviance of all kept rays, a function of each ray's (W, U) = (A V, sum_c w_c A (V cells(E)_c))
+    h_V  Harel's q-GGMRF density prior (6-neighbour pairs);  h_E = lam_E ||E||^2 + smooth_E / 2 ||inc E||^2 over the
+         incompatibility rows inside the material (StrainAgent)
+    S    {E = 0 off the material, div(w C E) = 0 at every face}: virtual work, traction-free faces (constraint.Constraints)
 
 Outer loop (Gauss-Newton): at x0 the deviance is replaced by its quadratic model in the rays' (W, U), with the gradient
 g_p and the Fisher information F_p from FitB.ray_system, and with V E linearized (V E ~ E0 V + V0 E - V0 E0):
@@ -15,11 +17,11 @@ Q + h_V + iota_{V>=0} + h_E + iota_S, with four agents:
 
     data       F_D(v) = argmin_x Q(x) + sum_b mu_Db/2 ||x_b - v_b||^2_{Lambda_b}           (V and E; VCD)
     density    F_V(v) = argmin_V h_V(V) + iota_{V>=0} + mu_V/2 ||V - v||^2_{Lambda_V}   (V; red-black ICD, MM)
-    strain     F_E(v) = argmin_E h_E(E) + mu_E/2 Lambda_E ||E - v||^2                   (E; exact, separable eigenbasis)
+    strain     F_E(v) = argmin_E h_E(E) + mu_E/2 Lambda_E ||E - v||^2                   (E; exact, preconditioned CG)
     constraint F_C(v) = P_S(v)                                                          (E; dual CG)
 
 Each block b (V or E) has its own agents, weights mu_ib (sum 1 over the block's agents) and metric Lambda_b (diagonal
-per voxel for V; a scalar for E, so that the constraint agent's prox is the Euclidean projection).  At consensus
+per cell for V; a scalar for E, so that the constraint agent's prox is the Euclidean projection).  At consensus
 equilibrium F_i(v_i) = x with sum_i mu_ib v_ib = x_b, x is a stationary point of the subproblem.
 The outer step x0 -> x0 + alpha (x_hat - x0) takes x_hat = (density agent's V, constraint agent's E), which is
 feasible, with a line search on the true objective.  At an outer fixed point (x_hat = x0) the stationarity conditions
@@ -35,6 +37,7 @@ from mbirtorch.qggmrf import b_tilde_by_definition
 from mbirtorch.hsnt.strain.tomo import QGGMRF_P, QGGMRF_Q, QGGMRF_T
 
 from .problem import ray_entries
+from .staggered import NORM_W, _apply_symbol, _inverse, _symbol, inc, inc_rows, inc_T, to_centres, to_centres_T
 
 
 def _now():
@@ -46,21 +49,16 @@ def dot(a, b):
     return float((a.double() * b.double()).sum())
 
 
+def cells(E):
+    """The staggered strain (6, n, n, n) at the cell centres, (n, n, n, 6): each shear the mean of its four edges."""
+    return to_centres(E).permute(1, 2, 3, 0).contiguous()
+
+
 # ---------------------------------------------------------------------------------------------------------- data agent
-_TRI7 = [(i, j) for i in range(7) for j in range(i, 7)]                       # packed symmetric 7 x 7: 28 entries
 _TRI6 = [(i, j) for i in range(6) for j in range(i, 6)]                       # packed symmetric 6 x 6: 21 entries
-
-
-def _unpack_index(m, tri):
-    idx = torch.zeros(m, m, dtype=torch.long)
-    for q, (i, j) in enumerate(tri):
-        idx[i, j] = idx[j, i] = q
-    return idx
-
-
-IDX7, IDX6 = _unpack_index(7, _TRI7), _unpack_index(6, _TRI6)
-T7I, T7J = torch.tensor([i for i, _ in _TRI7]), torch.tensor([j for _, j in _TRI7])
-DIAG7 = torch.tensor([q for q, (i, j) in enumerate(_TRI7) if i == j])        # packed positions of the diagonal
+IDX6 = torch.zeros(6, 6, dtype=torch.long)
+for _q, (_i, _j) in enumerate(_TRI6):
+    IDX6[_i, _j] = IDX6[_j, _i] = _q
 
 
 class ProjectorOps:
@@ -95,167 +93,138 @@ class ProjectorOps:
 
 
 class DataAgentVCD:
-    """The prox of the linearized deviance Q in (V, E), solved by block-Jacobi preconditioned conjugate directions over
-    all voxels: every voxel's 7 x 7 Newton direction (its column block's curvature plus the prox and damping diagonals),
-    then an exact search in the plane of that direction and the previous step.  Kept per ray: s_p = g_p +
-    F_p (y_p(x) - y0_p), the gradient of Q in (W, U) at the agent's current x.
+    """The prox of the linearized deviance Q in (V at the cells, E staggered), solved by block-Jacobi preconditioned
+    conjugate directions over all unknowns: a Newton direction from the block preconditioner, then an exact search in
+    the plane of that direction and the previous step.  The data see the strain at the cells (to_centres).  The
+    preconditioner is each cell's 4 x 4 block in (V, eps_xx, eps_yy, eps_zz), inverted with the prox and damping
+    diagonals, and a diagonal for the shears on the edges (the cells' shear curvature, carried to the edges).  Kept
+    per ray: s_p = g_p + F_p (y_p(x) - y0_p), the gradient of Q in (W, U) at the agent's current x.  Both ray <-> cell
+    passes take 7 channels: B^T s = [Y_0 + E0_j . Y_1:7, V0_j Y_1:7] with Y = A^T [s_W, w s_U] (the strain part then
+    carried to the edges by to_centres^T); B d = [Y_0, w_p . Y_1:7] with Y = A [d_V, E0 d_V + V0 d_E at the cells]."""
 
-    Storage per voxel: the current point (7 floats), the packed symmetric 7 x 7 block, inverted with the prox and damping
-    weights (28 floats), its diagonal before inversion (7 floats, for the damping term). x0 = (V0, E0) is the solver's
-    own tensors (not copied). Per ray: s (2) and the Fisher information (3); the view weights are the objective's.
-    Both ray <-> voxel passes take 7 channels: B^T s = [Y_0 + E0_j . Y_1:7, V0_j Y_1:7] with Y = A^T [s_W, w s_U];
-    B d = [Y_0, w_p . Y_1:7] with Y = A [d_V, E0 d_V + V0 d_E]."""
-
-    CHUNK = 1 << 18                                                           # voxels per batched 7 x 7 operation
+    CHUNK = 1 << 18                                                           # cells per batched block operation
 
     def __init__(self, ops, w_ray, n, sweeps=2):
         self.ops, self.w, self.n, self.N, self.sweeps = ops, w_ray, n, n ** 3, sweeps
-        self.mom = None
-        self.seconds = 0.0
+        self.seconds, self.mom = 0.0, None
 
-    def _flat(self, t):                                                       # (n, n, n[, c]) -> a view (N, c)
-        return t.reshape(self.N, -1)
+    def Bx(self, dV, dE):
+        N = self.N
+        dEc = to_centres(dE).reshape(6, N).T
+        Y = self.ops.fwd(torch.cat([dV.reshape(N, 1), self.Ec0 * dV.reshape(N, 1) + self.V0f[:, None] * dEc], 1).contiguous())
+        return torch.stack([Y[:, 0], (self.w * Y[:, 1:]).sum(1)], 1)
 
-    def relinearize(self, V0, E0, g, F, blocks=True):
-        """V0 (n, n, n), E0 (n, n, n, 6) (kept by reference), g (P, 2), F (P, 2, 2) at x0. The agent's current point
-        becomes x0; set_prox then forms the inverted blocks. A float32 g is kept, not copied: it becomes the running
-        ray gradient s and is updated in place. blocks=False keeps the previous linearization's blocks:
-        they are only the preconditioner (each update's search is exact), so a nearby linearization's serve, and
-        forming them costs about one more linearization."""
-        t0 = _now()
-        self.V0, self.E0 = V0, E0
-        self.X = torch.cat([V0[..., None], E0], -1)                            # the current point (n, n, n, 7)
-        self.mom = None                                                         # previous steps: a new quadratic
-        self.F3 = torch.stack([F[:, 0, 0], F[:, 0, 1], F[:, 1, 1]], 1).float()
-        self.s = g.float()
-        if blocks or not hasattr(self, "H"):
-            self._blocks()
-        self.seconds += _now() - t0
-
-    def _blocks(self):
-        """The packed 7 x 7 blocks H_j = sum_p B_pj^T F_p B_pj in self.H (n, n, n, 28): with kappa_pj = w_p . E0_j,
-        H_VV = T0 + 2 E0 . T1 + E0^T T2 E0, H_VE = V0 (T1 + T2 E0), H_EE = V0^2 T2, where T = sum_p a_pj^2 c_p of the ray
-        channels c = (F_WW, F_WU w, F_UU w w^T) (1 + 6 + 21), formed for the rays of each piece."""
-        w, F3 = self.w, self.F3
-        i6, j6 = torch.tensor([i for i, _ in _TRI6], device=w.device), torch.tensor([j for _, j in _TRI6], device=w.device)
-        chan = lambda r: torch.cat([F3[r, :1], F3[r, 1:2] * w[r], F3[r, 2:3] * w[r][:, i6] * w[r][:, j6]], 1)
-        T = self.ops.block_sums(chan, 28)
-        Tf, V0f, E0f = T.view(-1, 28), self.V0.reshape(-1), self.E0.reshape(-1, 6)
-        dev = T.device
-        idx6, t7i, t7j = IDX6.to(dev), T7I.to(dev), T7J.to(dev)
-        for c in range(0, Tf.shape[0], self.CHUNK):
-            sl = slice(c, c + self.CHUNK)
-            t0, t1, t2 = Tf[sl, 0], Tf[sl, 1:7], Tf[sl, 7:][:, idx6]           # t2 (m, 6, 6)
-            v0, e0 = V0f[sl], E0f[sl]
-            t2e = torch.einsum('mab,mb->ma', t2, e0)
-            H = torch.empty(len(t0), 7, 7, device=dev)
-            H[:, 0, 0] = t0 + 2 * (e0 * t1).sum(1) + (e0 * t2e).sum(1)
-            H[:, 0, 1:] = v0[:, None] * (t1 + t2e)
-            H[:, 1:, 0] = H[:, 0, 1:]
-            H[:, 1:, 1:] = (v0 * v0)[:, None, None] * t2
-            Tf[sl] = H[:, t7i, t7j]
-        self.H = T
-        self.Hd = T[..., DIAG7.to(dev)]                                        # (n, n, n, 7)
-        self.data_diag = (self.Hd[..., 0], self.Hd[..., 1:])                   # for the metric
-        self.inverted = False
-
-    def _diag(self, sl, lamV, lamE, damp):
-        dg = damp * self.Hd.reshape(-1, 7)[sl]
-        dg[:, 0] += lamV.reshape(-1)[sl]
-        dg[:, 1:] += lamE
-        return dg
-
-    def set_prox(self, lamV, lamE, damp=0.0):
-        """The prox weights (lamV (n, n, n), lamE scalar) and the Levenberg-Marquardt damping damp: the quadratic gets
-        damp/2 sum_j (x_j - x0_j)^T diag(H_j) (x_j - x0_j), which vanishes at x = x0 and so does not move an outer fixed
-        point. The blocks are kept inverted with these diagonals added; a new call first undoes the previous diagonals
-        (inverting back), so the blocks themselves are formed only when relinearize asks for them."""
-        t0 = _now()
-        Hf, dev = self.H.view(-1, 28), self.H.device
-        idx7, t7i, t7j = IDX7.to(dev), T7I.to(dev), T7J.to(dev)
-        for c in range(0, Hf.shape[0], self.CHUNK):
-            sl = slice(c, c + self.CHUNK)
-            H = Hf[sl][:, idx7]
-            if self.inverted:
-                H = torch.linalg.inv(H) - torch.diag_embed(self._diag(sl, *self._prox))
-            Hf[sl] = torch.linalg.inv(H + torch.diag_embed(self._diag(sl, lamV, lamE, damp)))[:, t7i, t7j]
-        self.lamV, self.lamE, self.damp = lamV, float(lamE), float(damp)
-        self._prox = (lamV, float(lamE), float(damp))
-        self.inverted = True
-        self.mom = None
-        self.seconds += _now() - t0
+    def BT(self, s):
+        n = self.n
+        Y = self.ops.back(torch.cat([s[:, :1], self.w * s[:, 1:]], 1))
+        gV = (Y[:, 0] + (self.Ec0 * Y[:, 1:]).sum(1)).reshape(n, n, n)
+        return gV, to_centres_T((self.V0f[:, None] * Y[:, 1:]).T.reshape(6, n, n, n).contiguous())
 
     def _Fy(self, dy):
         F = self.F3
         return torch.stack([F[:, 0] * dy[:, 0] + F[:, 1] * dy[:, 1], F[:, 1] * dy[:, 0] + F[:, 2] * dy[:, 1]], 1)
 
-    def _Bx_flat(self, dV, dE):
-        """dy = B (dV, dE) (P, 2) for dV (N,), dE (N, 6)."""
-        V0, E0 = self._flat(self.V0)[:, 0], self._flat(self.E0)
-        Y = self.ops.fwd(torch.cat([dV[:, None], E0 * dV[:, None] + V0[:, None] * dE], 1))
-        return torch.stack([Y[:, 0], (self.w * Y[:, 1:]).sum(1)], 1)
+    def relinearize(self, V0, E0, g, F, blocks=True):
+        t0 = _now()
+        self.V0, self.E0, self.V0f = V0, E0, V0.reshape(-1)
+        self.Ec0 = to_centres(E0).reshape(6, -1).T.contiguous()
+        self.XV, self.XE = V0.clone(), E0.clone()
+        self.F3 = torch.stack([F[:, 0, 0], F[:, 0, 1], F[:, 1, 1]], 1).float()
+        self.s = g.float()
+        self.mom = None
+        if blocks or not hasattr(self, "H4"):
+            self._blocks()
+        self.seconds += _now() - t0
 
-    def Bx(self, dV, dE):
-        """dy = B (dV, dE) for whole volumes dV (n, n, n), dE (n, n, n, 6)."""
-        return self._Bx_flat(self._flat(dV)[:, 0], self._flat(dE))
-
-    def _BTs(self):
-        """B^T s on every voxel (N, 7)."""
-        V0, E0 = self._flat(self.V0)[:, 0], self._flat(self.E0)
-        Y = self.ops.back(torch.cat([self.s[:, :1], self.w * self.s[:, 1:]], 1))
-        return torch.cat([(Y[:, 0] + (E0 * Y[:, 1:]).sum(1))[:, None], V0[:, None] * Y[:, 1:]], 1)
-
-    def _solve(self, r):
-        """-H_j^-1 r_j for every voxel (r (N, 7)), from the packed inverses."""
-        Hf = self.H.view(-1, 28)
-        idx7 = IDX7.to(r.device)
-        out = torch.empty_like(r)
-        for c in range(0, r.shape[0], self.CHUNK):
+    def _blocks(self):
+        """Each cell's 7 x 7 data curvature H_j = sum_p B_pj^T F_p B_pj in (V, E at the cell) at x0: with
+        kappa_pj = w_p . E0_j, H_VV = T0 + 2 E0 . T1 + E0^T T2 E0, H_VE = V0 (T1 + T2 E0), H_EE = V0^2 T2, where
+        T = sum_p a_pj^2 c_p of the ray channels c = (F_WW, F_WU w, F_UU w w^T) (1 + 6 + 21), from the projector's
+        entries.  Kept as the 4 x 4 (V, normal strains) block and the diagonal."""
+        w, F3, n, N = self.w, self.F3, self.n, self.N
+        i6 = torch.tensor([i for i, _ in _TRI6], device=w.device)
+        j6 = torch.tensor([j for _, j in _TRI6], device=w.device)
+        chan = lambda r: torch.cat([F3[r, :1], F3[r, 1:2] * w[r], F3[r, 2:3] * w[r][:, i6] * w[r][:, j6]], 1)
+        T = self.ops.block_sums(chan, 28).reshape(N, 28)
+        idx6 = IDX6.to(T.device)
+        self.H4 = torch.empty(N, 4, 4, device=T.device)
+        diag = torch.empty(N, 7, device=T.device)
+        for c in range(0, N, self.CHUNK):
             sl = slice(c, c + self.CHUNK)
-            out[sl] = -torch.einsum('nab,nb->na', Hf[sl][:, idx7], r[sl])
-        return out
+            t0, t1, t2 = T[sl, 0], T[sl, 1:7], T[sl, 7:][:, idx6]
+            e0, v0 = self.Ec0[sl], self.V0f[sl]
+            t2e = torch.einsum('mab,mb->ma', t2, e0)
+            H = torch.empty(len(t0), 7, 7, device=T.device)
+            H[:, 0, 0] = t0 + 2 * (e0 * t1).sum(1) + (e0 * t2e).sum(1)
+            H[:, 0, 1:] = v0[:, None] * (t1 + t2e); H[:, 1:, 0] = H[:, 0, 1:]
+            H[:, 1:, 1:] = (v0 * v0)[:, None, None] * t2
+            self.H4[sl] = H[:, :4, :4]
+            diag[sl] = torch.diagonal(H, dim1=1, dim2=2)
+        del T
+        self.HdV = diag[:, 0].reshape(n, n, n)
+        HdE = diag[:, 1:].T.reshape(6, n, n, n).contiguous()
+        self.HdE = torch.cat([HdE[:3], 0.25 * to_centres_T(HdE)[3:]], 0)       # an edge: 1/16 of its four cells' sum
+        self.data_diag = (self.HdV, HdE.permute(1, 2, 3, 0))                   # (for the metric: at the cells)
+
+    def set_prox(self, lamV, lamE, damp=0.0):
+        t0 = _now()
+        self.lamV, self.lamE, self.damp = lamV, float(lamE), float(damp)
+        dg = torch.stack([lamV.reshape(-1) + damp * self.HdV.reshape(-1)]
+                         + [lamE + damp * self.HdE[c].reshape(-1) for c in range(3)], 1)
+        self.inv4 = torch.empty_like(self.H4)
+        for c in range(0, self.N, self.CHUNK):
+            sl = slice(c, c + self.CHUNK)
+            self.inv4[sl] = torch.linalg.inv(self.H4[sl] + torch.diag_embed(dg[sl]))
+        self.invS = 1.0 / (self.HdE[3:] * (1 + damp) + lamE)
+        self.wV, self.wE = lamV + damp * self.HdV, lamE + damp * self.HdE
+        self.mom = None
+        self.seconds += _now() - t0
+
+    def _precond(self, rV, rE):
+        n = self.n
+        z4 = -torch.einsum('nab,nb->na', self.inv4, torch.cat([rV.reshape(-1, 1), rE[:3].reshape(3, -1).T], 1))
+        zE = torch.empty_like(rE)
+        zE[:3] = z4[:, 1:].T.reshape(3, n, n, n)
+        zE[3:] = -rE[3:] * self.invS
+        return z4[:, 0].reshape(n, n, n), zE
 
     def __call__(self, vV, vE):
-        """`sweeps` updates from the agent's current point, prox centre (vV, vE); returns the current point as views
-        (V (n, n, n), E (n, n, n, 6)) of the agent's own state.
-        Each update searches the plane of its Newton direction d and the previous step p (whose projection dy_p is
-        kept), minimizing the quadratic exactly there: for a fixed quadratic this is preconditioned conjugate gradients
-        (the line search alone is preconditioned steepest descent, slow on the smooth components a tomographic problem
-        leaves to the last)."""
+        """`sweeps` updates from the agent's current point, prox centre (vV, vE); returns the current point (V, E),
+        the agent's own state.  For a fixed quadratic the plane search is preconditioned conjugate gradients (the line
+        search alone is preconditioned steepest descent, slow on the smooth components a tomographic problem leaves to
+        the last)."""
         t0 = _now()
-        self.mom = None                                                         # each call: a new prox centre
+        self.mom = None
         for _ in range(self.sweeps):
-            x = self._flat(self.X)
-            x0 = torch.cat([self._flat(self.V0), self._flat(self.E0)], 1)
-            v = torch.cat([self._flat(vV), self._flat(vE)], 1)
-            lV = self._flat(self.lamV)
-            Dd = self.damp * self._flat(self.Hd)
-            pg = torch.cat([lV * (x[:, :1] - v[:, :1]), self.lamE * (x[:, 1:] - v[:, 1:])], 1) + Dd * (x - x0)
-            d = self._solve(self._BTs() + pg)                                   # (N, 7) Newton directions
-            dy = self._Bx_flat(d[:, 0], d[:, 1:])
-            diagw = torch.cat([lV, torch.full_like(lV, self.lamE).expand(-1, 6)], 1) + Dd
+            pgV = self.lamV * (self.XV - vV) + self.damp * self.HdV * (self.XV - self.V0)
+            pgE = self.lamE * (self.XE - vE) + self.damp * self.HdE * (self.XE - self.E0)
+            gV, gE = self.BT(self.s)
+            dV, dE = self._precond(gV + pgV, gE + pgE)
+            dy = self.Bx(dV, dE)
 
-            def quad(u, du, q, dq):                                             # u^T H q from projections and diagonals
-                return (du * self._Fy(dq)).sum() + (diagw * u * q).sum()
-            g1 = (self.s * dy).sum() + (pg * d).sum()
-            h11 = quad(d, dy, d, dy)
-            a, b = (-g1 / h11.clamp_min(1e-30)).clamp(0.0, 2.0), 0.0
+            def quad(uV, uE, du, qV, qE, dq):
+                return (du * self._Fy(dq)).sum() + (self.wV * uV * qV).sum() + (self.wE * uE * qE).sum()
+            g1 = (self.s * dy).sum() + (pgV * dV).sum() + (pgE * dE).sum()
+            h11 = quad(dV, dE, dy, dV, dE, dy)
+            a, b = (-g1 / h11.clamp_min(1e-30)).clamp(0.0, 2.0), None
             if self.mom is not None:
-                p, dyp = self.mom
-                g2 = (self.s * dyp).sum() + (pg * p).sum()
-                h12, h22 = quad(d, dy, p, dyp), quad(p, dyp, p, dyp)
+                pV, pE, dyp = self.mom
+                g2 = (self.s * dyp).sum() + (pgV * pV).sum() + (pgE * pE).sum()
+                h12, h22 = quad(dV, dE, dy, pV, pE, dyp), quad(pV, pE, dyp, pV, pE, dyp)
                 det = h11 * h22 - h12 * h12
                 if float(det) > 1e-12 * float(h11 * h22):
                     a, b = (-g1 * h22 + g2 * h12) / det, (-g2 * h11 + g1 * h12) / det
-            plane = self.mom is not None and torch.is_tensor(b)
-            step = a * d + b * p if plane else a * d
-            dstep = a * dy + b * dyp if plane else a * dy
-            self.X.view(-1, 7).add_(step)
-            self.s.add_(self._Fy(dstep))
-            self.mom = (step, dstep)
-            del x, x0, v, lV, Dd, pg, d, dy, diagw                              # before the next sweep's: not both alive
+            if b is not None:
+                sV, sE, sy = a * dV + b * pV, a * dE + b * pE, a * dy + b * dyp
+            else:
+                sV, sE, sy = a * dV, a * dE, a * dy
+            self.XV.add_(sV); self.XE.add_(sE); self.s.add_(self._Fy(sy))
+            self.mom = (sV, sE, sy)
         self.seconds += _now() - t0
-        return self.X[..., 0], self.X[..., 1:]
+        return self.current()
+
+    def current(self):
+        return self.XV, self.XE
 
 
 # ------------------------------------------------------------------------------------------------------- prior agents
@@ -295,69 +264,57 @@ class DensityAgent:
 
 
 class StrainAgent:
-    """prox of h_E = lam_E ||E||^2 + smooth_E / 2 sum_d ||W_d D2_d E||^2 (D2_d: second differences along axis d; W_d
-    keeps the rows whose three voxels are all in the support, objective.strain_rows): A E = lam v with
-    A = (2 lam_E + lam) I + smooth_E sum_d D2_d^T W_d D2_d, the same for each strain component.
+    """The prox of h_E = lam_E ||E||^2 + s/2 sum NORM_W (rows inc E)^2 (rows: staggered.inc_rows of the material's
+    strain unknowns): (c I + s inc^T W inc) E = lam v with c = 2 lam_E + lam, solved by conjugate gradients
+    preconditioned with the periodic symbol of the whole grid's operator (all rows), warm-started, to a relative
+    residual RTOL."""
 
-    A differs from the whole grid's operator A0 (all rows kept: K1 (+) K1 (+) K1, K1 = D2^T D2) only by the rows that
-    cross the support's surface, so A0, solved exactly in K1's eigenbasis, preconditions conjugate gradients on A
-    well. Each component is solved on its own (one component's CG vectors alive), started from the previous call's
-    output, to a relative residual RTOL."""
+    RTOL, MAXITER = 1e-5, 200
 
-    RTOL, MAXITER = 1e-5, 100
-
-    def __init__(self, n, lam_E, smooth_E, rows, dev="cuda"):
-        D2 = np.zeros((n - 2, n))
-        for i in range(n - 2):
-            D2[i, i:i + 3] = (1.0, -2.0, 1.0)
-        ev, Q = np.linalg.eigh(D2.T @ D2)
-        self.Q = torch.as_tensor(Q, device=dev, dtype=torch.float32)
-        e = torch.as_tensor(ev, device=dev, dtype=torch.float32)
-        self.ksum = e[:, None, None] + e[None, :, None] + e[None, None, :]
-        self.lam_E, self.smooth_E, self.rows = float(lam_E), float(smooth_E), rows
-        self.last = None
+    def __init__(self, con, s, lam_E):
+        self.s, self.lam_E, self.dev = float(s), float(lam_E), con.dev
+        n = con.n
+        self.W = torch.tensor(NORM_W, device=self.dev)[:, None, None, None]
+        self.rows = torch.ones(6, n, n, n, device=self.dev)
+        self.S = _symbol(self.smooth_hess, 6, n, self.dev)
+        self.rows = inc_rows(con.M)
+        x = torch.randn(6, n, n, n, device=self.dev)                          # the largest curvature, by power steps
+        for _ in range(30):
+            x = self.smooth_hess(x); x /= x.norm()
+        self.top = float((x * self.smooth_hess(x)).sum())
+        self.last, self._Ainv, self._c = None, None, None
         self.seconds, self.iters = 0.0, []
 
-    def _A0inv(self, r, lam):                                                  # the whole grid's operator, exactly
-        Q = self.Q
-        x = torch.einsum('ai,ajk->ijk', Q, r)                                  # Q^T along each axis
-        x = torch.einsum('bj,ibk->ijk', Q, x)
-        x = torch.einsum('ck,ijc->ijk', Q, x)
-        x /= 2 * self.lam_E + self.smooth_E * self.ksum + lam
-        x = torch.einsum('ia,ajk->ijk', Q, x)                                  # Q along each axis
-        x = torch.einsum('jb,ibk->ijk', Q, x)
-        return torch.einsum('kc,ijc->ijk', Q, x)
+    def smooth_hess(self, E):
+        return self.s * inc_T(inc(E) * self.rows * self.W)
 
-    def _A(self, x, lam):
-        out = (2 * self.lam_E + lam) * x
-        for d, w in enumerate(self.rows):
-            df = x.diff(dim=d, n=2).mul_(w)
-            m = df.shape[d]
-            out.narrow(d, 0, m).add_(df, alpha=self.smooth_E)
-            out.narrow(d, 1, m).add_(df, alpha=-2 * self.smooth_E)
-            out.narrow(d, 2, m).add_(df, alpha=self.smooth_E)
-        return out
+    def value(self, E):
+        return (self.lam_E * float((E.double() ** 2).sum())
+                + 0.5 * self.s * float(((inc(E) * self.rows).double() ** 2 * self.W.double()).sum()))
+
+    def _prec(self, r, c):
+        if self._c != c:                                                       # c is fixed once the metric is
+            self._Ainv, self._c, self.S = _inverse(self.S, c), c, None
+        return _apply_symbol(self._Ainv, r)
 
     def __call__(self, v, lam):
         t0 = _now()
-        out = torch.empty_like(v)
-        for c in range(v.shape[-1]):
-            b = lam * v[..., c]
-            x = self.last[..., c].clone() if self.last is not None else self._A0inv(b, lam)
-            r = b - self._A(x, lam)
-            tol2 = self.RTOL ** 2 * float((b * b).sum())
-            z = self._A0inv(r, lam); p = z.clone(); rz = float((r * z).sum()); k = 0
-            while k < self.MAXITER and float((r * r).sum()) > tol2:
-                Ap = self._A(p, lam)
-                a = rz / float((p * Ap).sum())
-                x.add_(p, alpha=a); r.sub_(Ap, alpha=a)
-                z = self._A0inv(r, lam); rz_new = float((r * z).sum())
-                p.mul_(rz_new / rz).add_(z); rz, k = rz_new, k + 1
-            out[..., c] = x
-            self.iters.append(k)
-        self.last = out
+        c = 2 * self.lam_E + lam
+        b = lam * v
+        A = lambda x: c * x + self.smooth_hess(x)
+        x = self.last.clone() if self.last is not None else self._prec(b, c)
+        r = b - A(x)
+        tol2 = self.RTOL ** 2 * float((b * b).sum())
+        z = self._prec(r, c); p = z.clone(); rz = float((r * z).sum()); k = 0
+        while k < self.MAXITER and float((r * r).sum()) > tol2:
+            Ap = A(p); a = rz / float((p * Ap).sum())
+            x.add_(p, alpha=a); r.sub_(Ap, alpha=a)
+            z = self._prec(r, c); rz_new = float((r * z).sum())
+            p.mul_(rz_new / rz).add_(z); rz, k = rz_new, k + 1
+        self.last = x
+        self.iters.append(k)
         self.seconds += _now() - t0
-        return out
+        return x
 
 
 class ConstraintAgent:
@@ -376,14 +333,15 @@ class ConstraintAgent:
         return out
 
 
-# ------------------------------------------------------------------------------------------------------------ the solver
+# --------------------------------------------------------------------------------------------------------- the solver
 class AverageStop:
     """The stopping rule: one threshold, tau, in microstrain.
 
     From about its sixth outer step the iterate bounces across the solution: at 256^3 consecutive strain steps were
     nearly opposite (cosine -0.86 to -0.99), each ~20 ue, while the iterate came barely closer. The average of the last
     two iterates, x_bar_k = (x_k + x_k-1) / 2, cancels the bounce. The run stops when x_bar moved by less than tau in
-    one outer step, |x_bar_k - x_bar_k-1| = |x_k - x_k-2| / 2 (strain RMS over the support and the six components), and
+    one outer step, |x_bar_k - x_bar_k-1| = |x_k - x_k-2| / 2 (strain RMS at the cells over the support and the
+    six components), and
     returns x_bar. For an iteration converging at a steady rate r the remaining distance is at most that change times
     r / (1 - r); at 256^3, tau = 2 ue left x_bar ~5 ue from the converged strain (~1% of the field's 500 ue RMS).
     The hard constraint is linear and V >= 0 is convex, so x_bar is as feasible as the iterates. Two outer steps
@@ -399,7 +357,7 @@ class AverageStop:
         self.pts = (self.pts + [(V.cpu(), E.cpu())])[-3:]
         if len(self.pts) < 3:
             return False
-        d = (self.pts[2][1][self.mask] - self.pts[0][1][self.mask]).double()
+        d = (cells(self.pts[2][1])[self.mask] - cells(self.pts[0][1])[self.mask]).double()
         self.change = 0.5 * float(d.square().mean().sqrt())
         return self.change < self.tau
 
@@ -417,7 +375,7 @@ class MaceVCD:
             through its fit.
         con: The constraint set (constraint.Constraints).
         ops: The data agent's operators (ProjectorOps).
-        mask: The support (n, n, n), bool.
+        mask: The cells with material (n, n, n), bool (con.M[0] > 0).
         inner (int): MACE iterations per linearization, at most (the inexact-Newton tolerance, _inner_tol, normally
             ends them sooner).
         rho (float): The Mann step (0.5 is consensus ADMM).
@@ -425,7 +383,7 @@ class MaceVCD:
         sweeps (int): The data agent's updates per call.
         dens_iters (int): The density agent's red-black sweeps per call.
         mu_V, mu_E (tuple): The block weights: mu_V = (data, density), mu_E = (data, strain, constraint).
-        blocks_at (tuple): The linearizations at which the data agent's 7 x 7 blocks are formed (kept in between).
+        blocks_at (tuple): The linearizations at which the data agent's blocks are formed (kept in between).
         max_retries (int): Damped re-solves after a rejected step.
     """
 
@@ -440,7 +398,7 @@ class MaceVCD:
         self.data = DataAgentVCD(ops, objective.w_ray, n, sweeps=sweeps)
         self.mu_V, self.mu_E = mu_V, mu_E
         self.dens = DensityAgent(n, float(objective.sigma_V[0]), objective.voxel_scale, iters=dens_iters, dev=dev)
-        self.strain = StrainAgent(n, objective.lam_E, objective.smooth_E, objective.strain_rows, dev)
+        self.strain = StrainAgent(con, objective.smooth_E, objective.lam_E)
         self.cons = ConstraintAgent(con)
         self.log = log
         self.W = None
@@ -449,16 +407,20 @@ class MaceVCD:
         self.n_lin = 0
         self.history = []
 
+    def prior_value(self, V, E):
+        """h_V(V) + h_E(E)."""
+        return float(self.o._dens_prior_value(V[..., None])) + self.strain.value(E)
+
     # -- the objective and its linearization
     def loss(self, V, E):
-        d = self.o.data_loss(V[..., None], E[..., None, :])
-        return d + self.o.prior(V[..., None], E[..., None, :]), d
+        d = self.o.data_loss(V[..., None], cells(E)[..., None, :])
+        return d + self.prior_value(V, E), d
 
     def linearize(self, V, E):
         """The rays' deviance gradient g (P, 2) and Fisher information F (P, 2, 2) in (W, U) at (V, E)
         (FitB.ray_system)."""
         o, fit = self.o, self.o.fit
-        o.V, o.E = V[..., None], E[..., None, :]                                # views: (V, E) are never changed in place
+        o.V, o.E = V[..., None], cells(E)[..., None, :]                         # (V, E) are never changed in place
         o.sync()
         cache = fit._state(fit.g)
         P = fit.T.shape[0]
@@ -472,21 +434,22 @@ class MaceVCD:
         """The subproblem's objective at (V, E) (V >= 0, E in S assumed): Q + h_V + h_E, Q relative to x0."""
         d = self.data
         dy = d.Bx(V - d.V0, E - d.E0)
-        g = d.s - d._Fy(d.Bx(d.X[..., 0] - d.V0, d.X[..., 1:] - d.E0))         # the gradient at x0
-        return dot(g, dy) + 0.5 * dot(dy, d._Fy(dy)) + self.o.prior(V[..., None], E[..., None, :])
+        XV, XE = d.current()
+        g = d.s - d._Fy(d.Bx(XV - d.V0, XE - d.E0))                             # the gradient at x0
+        return dot(g, dy) + 0.5 * dot(dy, d._Fy(dy)) + self.prior_value(V, E)
 
     def _set_metric(self):
         """The blocks' metrics. Lambda_V per voxel = c_V x the data's curvature in V (floored at a thousandth of its
         median over the support). Lambda_E (a scalar, so that the constraint agent's prox is the Euclidean projection)
         = c_E x the geometric mean of the data's median curvature in E over the support and the strain prior's largest
-        curvature (smooth_E x 48, the top of the second-difference operator's spectrum): the usual ADMM-penalty choice
+        curvature (the strain agent's top, by power iteration): the usual ADMM-penalty choice
         between the two terms' curvature scales, which moves with the grid as both do."""
         tvv, tee = self.data.data_diag
         m = self.mask
         med = float(tvv[m].median())
         self.LV = self.c_tau[0] * tvv.clamp_min(1e-3 * med)
         dE = float(tee[m].mean(1).median())
-        self.LE = self.c_tau[1] * math.sqrt(dE * 48 * self.o.smooth_E)
+        self.LE = self.c_tau[1] * math.sqrt(dE * self.strain.top)
         self.log(f"metric: Lambda_V median {float(self.LV[m].median()):.3e}  Lambda_E {self.LE:.3e} "
                  f"(median data curvature in E {dE:.3e})")
 
@@ -586,7 +549,7 @@ class MaceVCD:
         return 0.0, l0, None
 
     def run(self, V, E, outer=60, time_limit=None, callback=None, tau_ue=2.0):
-        """V (n, n, n), E (n, n, n, 6) start (E feasible); tau_ue: AverageStop's threshold (microstrain).
+        """V (n, n, n), E (6, n, n, n) start (E feasible, staggered); tau_ue: AverageStop's threshold (microstrain).
         Returns x_bar = (V, E), the mean of the last two iterates (AverageStop); the callback sees the iterates, and
         self.result holds the objective at x_bar and at the last iterate.
 
@@ -661,7 +624,7 @@ class MaceVCD:
                        agent_seconds=dict(data=round(self.data.seconds, 1), density=round(self.dens.seconds, 2),
                                           strain=round(self.strain.seconds, 2), constraint=round(self.cons.seconds, 1)),
                        proj_iters=float(np.mean(self.cons.iters[-max(mace_its - self.history[-1]["mace"], 1):])),
-                       strain_iters=float(np.mean(self.strain.iters[-6 * max(mace_its - self.history[-1]["mace"], 1):])))
+                       strain_iters=float(np.mean(self.strain.iters[-max(mace_its - self.history[-1]["mace"], 1):])))
             self.history.append(rec)
             self.log(rec)
             t1 = _now()

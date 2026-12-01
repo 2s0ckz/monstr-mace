@@ -13,8 +13,9 @@ setup() runs the three setup steps and returns the state from which the solver s
           rows, through the crop), in float16 on the GPU.  Leaving out the rays that miss the crop is exact: with the
           density zero outside the crop and the global parameters frozen, their likelihood terms are constants.
   Step 3  density: a CGLS start, nonnegative least squares (FISTA) of the per-ray iron amounts, then density-only
-          Gauss-Newton steps with Harel's density prior.  The support is the MBIR attenuation CT's (ct_support.py),
-          brought to this grid by voxel fraction.
+          Gauss-Newton steps with Harel's density prior.
+The strain's support and stiffness weights are the MBIR attenuation CT's (ct_support.py), brought to this grid as each
+voxel's fraction inside it (ct_fill).
 
 The deviance is the Poisson likelihood of the raw counts (a dose per ray and bin; FitBRay), with the dose divided by
 the counts' dispersion measured on the air rays.  Rays through the sample holder (detector rows below the cube) are
@@ -216,32 +217,31 @@ def nnls_density(fit, proj, rm, x, iters):
     return x
 
 
-def ct_support(path, b, m):
-    """The MBIR CT's support (ct_support.py, branch layout, binning b_ct <= b) on this fit's grid (binning b), cropped
-    to the centred m^3: a fit voxel is in when at least half of its CT voxels are."""
+def ct_fill(path, b, m):
+    """Each fit voxel's fraction inside the MBIR CT's support (ct_support.py, branch layout, binning b_ct <= b): the
+    fraction of its CT voxels in the support, on this fit's grid (binning b) cropped to the centred m^3."""
     z = np.load(os.path.join(path, "ct_density.npz"))
-    M, f = z["mask"], b // int(z["bin"])
+    M, f = z["mask"].astype(np.float32), b // int(z["bin"])
     n = M.shape[0] // f
-    M = M.reshape(n, f, n, f, n, f).mean((1, 3, 5)) >= 0.5
+    M = M.reshape(n, f, n, f, n, f).mean((1, 3, 5))
     k = (n - m) // 2
     assert M[:k].sum() + M[n - k:].sum() + M[:, :k].sum() + M[:, n - k:].sum() + M[..., :k].sum() + M[..., n - k:].sum() == 0
     return M[k:n - k, k:n - k, k:n - k]
 
 
 # ----------------------------------------------------------------------------------------------- the whole setup
-def setup(b, cal_bin, ct_dir, cache_file=None, dev="cuda", chunk=2048, cal_rounds=30, pixel_steps=3, cgls=20, nnls=300,
+def setup(b, cal_bin, cache_file=None, dev="cuda", chunk=2048, cal_rounds=30, pixel_steps=3, cgls=20, nnls=300,
           density_steps=5, log=print):
     """This function runs Steps 1-3 and returns the state from which the solver starts.
 
     Args:
         b (int): The detector binning of the fit (512 / b is the grid).
         cal_bin (int): The detector binning of the calibration (a multiple of b).
-        ct_dir (str): The folder of the MBIR CT whose support is the fit's (ct_support.py output).
         cache_file (str, optional): If given, the state is saved there, and read from there when it exists.
 
     Returns:
         dict: fit (the spectral model with frozen globals and the kept rays' data), proj (the kept rays' projector),
-        V (the density), mask_b (the support), w (the strain weights), n (the crop's side), nfull (the grid's side),
+        V (the density), w (the strain weights), n (the crop's side), nfull (the grid's side),
         info, setup_seconds.
     """
     if cache_file and os.path.exists(cache_file):
@@ -282,8 +282,7 @@ def setup(b, cal_bin, ct_dir, cache_file=None, dev="cuda", chunk=2048, cal_round
         tf.density_step()
     V = tf.V.detach().clone()
     del tf
-    mask_b = torch.as_tensor(ct_support(ct_dir, b, n), device=dev)
-    st = dict(fit=fit, proj=proj, V=V, mask_b=mask_b, w=proj.weights(), lam=lam, info=info, n=n, nfull=info["n"],
+    st = dict(fit=fit, proj=proj, V=V, w=proj.weights(), lam=lam, info=info, n=n, nfull=info["n"],
               setup_seconds=time.time() - t_all, b=b)
     if cache_file:
         torch.save(st, cache_file)
@@ -308,12 +307,11 @@ def fast_operators(st):
 
 
 def make_objective(st, V, E):
-    """The objective f = D + h_V + h_E at (V (n, n, n, 1), E (n, n, n, 1, 6)), with the fit's prior settings: the
-    quadratic second-difference strain smoothness prior (Harel's scale for order 2) over the difference rows inside
-    the support, and the density prior."""
+    """The objective at (V (n, n, n, 1), E at the cells (n, n, n, 1, 6)), with the fit's prior settings: the density
+    prior, the strain ridge lam_E, and the strain prior's strength smooth_E = 1 / 3.8e-4^2 (Harel's scale for second
+    derivatives of the strain per voxel squared, which the incompatibility is)."""
     o = TomoObjective(st["fit"], st["proj"], V, E, weights=st["w"], support=False, smooth_sd=tomo.STRAIN_SMOOTH2_SD,
                       smooth_order=2, strain_prior="quadratic", density_smooth=True)
-    o.set_support(st["mask_b"])
     return o
 
 
