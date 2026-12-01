@@ -10,8 +10,8 @@ solved by MACE with four agents: a data agent (block-Jacobi conjugate directions
 strain-prior agent and the constraint's projection. See [docs/algorithm.md](docs/algorithm.md).
 
 The strain lives on a staggered grid: normal strains at the voxel centres, shears on the voxel edges. Equilibrium is
-the discrete principle of virtual work at the voxel faces, with each voxel's stiffness weighted by its fraction inside
-the CT's support, so the free surface is traction-free without differencing the stress across it, and the mean stress
+the discrete principle of virtual work at the voxel faces, with each voxel's stiffness weighted by its fraction of
+material (from the CT's support and, near its surface, the CT's attenuation), so the free surface is traction-free without differencing the stress across it, and the mean stress
 is zero. The strain prior penalizes the incompatibility (the source of the residual stress) over the rows that lie
 inside the material.
 

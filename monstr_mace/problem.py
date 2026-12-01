@@ -14,8 +14,8 @@ setup() runs the three setup steps and returns the state from which the solver s
           density zero outside the crop and the global parameters frozen, their likelihood terms are constants.
   Step 3  density: a CGLS start, nonnegative least squares (FISTA) of the per-ray iron amounts, then density-only
           Gauss-Newton steps with Harel's density prior.
-The strain's support and stiffness weights are the MBIR attenuation CT's (ct_support.py), brought to this grid as each
-voxel's fraction inside it (ct_fill).
+The strain's support and stiffness weights come from the MBIR attenuation CT (ct_support.py): each voxel's fraction of
+material, from the CT's support and, near its surface, the CT's attenuation (ct_fraction, ct_fill).
 
 The deviance is the Poisson likelihood of the raw counts (a dose per ray and bin; FitBRay), with the dose divided by
 the counts' dispersion measured on the air rays.  Rays through the sample holder (detector rows below the cube) are
@@ -42,6 +42,9 @@ A0 = D0 * np.sqrt(2.0)              # bcc lattice parameter
 CROP_MARGIN = 2                     # calibration-grid voxels between the cube's box and the crop's faces
 CAL_STOP_SE = 0.1                   # calibration stops when the global step moves < 0.1 standard error and the loss is flat
 RAY_CHUNK = 16384                   # rays per chunk of the spectral model during the solve
+EDGE_BAND = 1                       # CT voxels either side of the support's surface whose attenuation sets their fraction
+EDGE_DEEP = 3                       # CT voxels inside the surface from which the interior attenuation is taken
+EDGE_SIGMA = 3.0                    # CT voxels: the reach of the local interior attenuation
 
 
 class FitBRay(FitB):
@@ -217,11 +220,29 @@ def nnls_density(fit, proj, rm, x, iters):
     return x
 
 
+def ct_fraction(V, mask):
+    """Each CT voxel's fraction of material: 1 inside the support and 0 outside it, except in a band within EDGE_BAND
+    voxels of the support's surface (either side), where it is the voxel's attenuation over the local interior
+    attenuation, clipped to [0, 1].  A voxel the surface cuts holds that fraction of material and attenuates in
+    proportion (partial volume); the CT's blur spreads the edge over about a voxel either side but keeps the material
+    across it.  The interior attenuation is the mean of V over the deep interior (at least EDGE_DEEP voxels inside)
+    near each voxel (Gaussian, EDGE_SIGMA voxels), so no single material value is assumed; deeper inside, the weight
+    stays 1, so the bulk's noise (about 6% at binning 2) does not reach the stiffness."""
+    from scipy import ndimage
+    V, mask = np.asarray(V, np.float32), np.asarray(mask, bool)
+    din = ndimage.distance_transform_edt(mask).astype(np.float32)
+    deep = (din >= EDGE_DEEP).astype(np.float32)
+    mu = ndimage.gaussian_filter(V * deep, EDGE_SIGMA) / np.maximum(ndimage.gaussian_filter(deep, EDGE_SIGMA), 1e-12)
+    band = (mask & (din <= EDGE_BAND)) | (~mask & (ndimage.distance_transform_edt(~mask) <= EDGE_BAND))
+    return np.where(band, np.clip(V / np.maximum(mu, 1e-30), 0, 1), mask).astype(np.float32)
+
+
 def ct_fill(path, b, m):
-    """Each fit voxel's fraction inside the MBIR CT's support (ct_support.py, branch layout, binning b_ct <= b): the
-    fraction of its CT voxels in the support, on this fit's grid (binning b) cropped to the centred m^3."""
+    """Each fit voxel's fraction of material from the MBIR CT (ct_support.py, branch layout, binning b_ct <= b): the
+    mean of its CT voxels' fractions (ct_fraction), on this fit's grid (binning b) cropped to the centred m^3.  These
+    are the stiffness weights; with the CT at the fit's resolution they still resolve the surface within a voxel."""
     z = np.load(os.path.join(path, "ct_density.npz"))
-    M, f = z["mask"].astype(np.float32), b // int(z["bin"])
+    M, f = ct_fraction(z["V"], z["mask"]), b // int(z["bin"])
     n = M.shape[0] // f
     M = M.reshape(n, f, n, f, n, f).mean((1, 3, 5))
     k = (n - m) // 2

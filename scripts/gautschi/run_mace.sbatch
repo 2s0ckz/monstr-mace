@@ -27,6 +27,8 @@ export TRITON_CACHE_DIR=$S/triton_cache       # compiled Triton kernels on scrat
 export GPU_CAP_GB=80
 nvidia-smi --query-gpu=name,memory.total --format=csv
 cd ${CODE:-$S/code/monstr-mace}               # this repository on scratch
+# this package and mbirtorch's hsnt branch (MBIRTORCH: a checkout or copy of it; the env's own mbirtorch lacks it)
+export PYTHONPATH=$PWD:${MBIRTORCH:-/scratch/gautschi/jhouri/fecube_v4/pylib}
 python scripts/run_mace.py --bin $B --ct $CT --out $S/runs/mace_$((512 / B)) $EXTRA
 python scripts/plot_strain_slices.py $S/runs/mace_$((512 / B)) || true
 echo ALL_DONE

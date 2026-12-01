@@ -22,5 +22,7 @@ export SPECTRAL_CACHE=$S/cache
 export GPU_CAP_GB=80
 nvidia-smi --query-gpu=name,memory.total --format=csv
 cd ${CODE:-$S/code/monstr-mace}               # this repository on scratch
+# this package and mbirtorch's hsnt branch (MBIRTORCH: a checkout or copy of it; the env's own mbirtorch lacks it)
+export PYTHONPATH=$PWD:${MBIRTORCH:-/scratch/gautschi/jhouri/fecube_v4/pylib}
 python scripts/run_ct_support.py --bin $BIN --iters 20 --out $S/ct/ct_mbir_b$BIN
 echo ALL_DONE

@@ -1,7 +1,7 @@
 """This module holds the hard mechanics constraint on the strain and its Euclidean projection.
 
 The strain lives on the staggered grid (staggered.py).  Each cell has a stiffness weight w in [0, 1], its fraction
-inside the CT's support (problem.ct_fill); an edge's weight is the mean of its four cells'.  The constraint set is
+of material from the CT (problem.ct_fill: the CT's support, and its attenuation near the surface); an edge's weight is the mean of its four cells'.  The constraint set is
   S = {E : E = 0 where the weight is 0,  G E = div(w C E) = 0 at every face}
 (isotropic stiffness C, Poisson ratio NU).  This is the discrete principle of virtual work:
 <G E, u> = -<w C E, symgrad u> for every face displacement u, so G E = 0 says that the stress does no work in any
@@ -16,7 +16,7 @@ import torch
 from .staggered import AX, COMP, D, D_T, _apply_symbol, _inverse, _symbol, edge_weights, offsets
 
 NU = 0.29                                  # Poisson ratio of iron
-FILL_MIN = 0.05                            # cells less filled than this hold no material
+FILL_MIN = 0.2                             # cells less filled than this hold no material (slivers barely constrained)
 
 
 class Constraints:

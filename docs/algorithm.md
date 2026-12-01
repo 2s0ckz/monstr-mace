@@ -24,8 +24,12 @@ z, …), displacements and forces on the cell faces (MAC / Virieux). A differenc
 centres and the half positions, forward one way and backward the other; these commute, so inc(sym∇u) = 0 exactly for
 every displacement u.
 
-**The constraint** (`constraint.py`). Each cell has a stiffness weight w ∈ [0, 1], its fraction inside the CT's support
-(`problem.ct_fill`; cells below 0.05 hold no material); an edge's weight is the mean of its four cells'. G E =
+**The constraint** (`constraint.py`). Each cell has a stiffness weight w ∈ [0, 1], its fraction of material
+(`problem.ct_fill`): at the CT's resolution, 1 inside the CT's support and 0 outside, except within one CT voxel of
+the support's surface, where it is the CT's attenuation over the local interior attenuation (partial volume), clipped to
+[0, 1]; then averaged over each fit cell's CT voxels. So the surface is placed within a voxel even when the CT has the
+fit's resolution. Cells below 0.2 hold no material (thinner slivers are barely constrained and slow the projection).
+An edge's weight is the mean of its four cells'. G E =
 div(w C E) at every face. This is the discrete principle of virtual work, ⟨G E, u⟩ = −⟨w C E, sym∇u⟩ for every face
 displacement u: the stress does no work in any virtual displacement. No difference of the stress is taken across the
 surface: a surface face's row is the weak form's boundary term, σ·n = 0, so the faces are traction-free without normals
