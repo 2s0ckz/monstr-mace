@@ -97,6 +97,10 @@ over the material) and returns x̄.
 
 ## Cost
 
+The constraint's div, div^T and the prior's inc, inc^T run as single Triton kernels (`stencil.py`): each is a fixed
+periodic stencil of reach one voxel whose coefficients are read off the PyTorch operator, which stays the definition
+(the tests check they agree). The FFT preconditioners batch all fields in one transform.
+
 At 64³ (a 48³ crop) one run takes about 2.5 min on an RTX 3070. At 512³ (a 384³ crop, 23.0 M rays) the setup, cached,
 takes 3,380 s once on an H100; the float16 measured spectra and doses take 25.6 GB (23.0 M rays × 278 bins × 2), and the
 strain prior's preconditioner about 8 GB (a 6×6 complex matrix per frequency). The solver has not been run at 512³ yet.

@@ -38,6 +38,7 @@ from mbirtorch.hsnt.strain.tomo import QGGMRF_P, QGGMRF_Q, QGGMRF_T
 
 from .problem import ray_entries
 from .staggered import NORM_W, _apply_symbol, _inverse, _symbol, inc, inc_rows, inc_T, to_centres, to_centres_T
+from .stencil import Stencil
 
 
 def _now():
@@ -275,6 +276,7 @@ class StrainAgent:
         self.s, self.lam_E, self.dev = float(s), float(lam_E), con.dev
         n = con.n
         self.W = torch.tensor(NORM_W, device=self.dev)[:, None, None, None]
+        self.inc, self.inc_T = Stencil.of(inc, 6, 6, self.dev), Stencil.of(inc_T, 6, 6, self.dev)   # one Triton kernel each
         self.rows = torch.ones(6, n, n, n, device=self.dev)
         self.S = _symbol(self.smooth_hess, 6, n, self.dev)
         self.rows = inc_rows(con.M)
@@ -286,11 +288,11 @@ class StrainAgent:
         self.seconds, self.iters = 0.0, []
 
     def smooth_hess(self, E):
-        return self.s * inc_T(inc(E) * self.rows * self.W)
+        return self.s * self.inc_T(self.inc(E) * self.rows * self.W)
 
     def value(self, E):
         return (self.lam_E * float((E.double() ** 2).sum())
-                + 0.5 * self.s * float(((inc(E) * self.rows).double() ** 2 * self.W.double()).sum()))
+                + 0.5 * self.s * float(((self.inc(E) * self.rows).double() ** 2 * self.W.double()).sum()))
 
     def _prec(self, r, c):
         if self._c != c:                                                       # c is fixed once the metric is

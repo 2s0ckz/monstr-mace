@@ -1,7 +1,7 @@
 """The staggered grid and the constraint: the operators are adjoint pairs and form an exact complex, G is the discrete
 principle of virtual work, the projection is feasible, idempotent and orthogonal with zero mean stress and an exact
 warm start, and the incompatibility's inside rows characterize compatibility exactly (the discrete Saint-Venant
-theorem)."""
+theorem), and the Triton stencils compute the same operators."""
 import numpy as np
 import torch
 
@@ -77,3 +77,17 @@ def test_inside_rows_are_exactly_compatibility():
     assert int(act.sum()) - rank(Inc[rows][:, act]) == compatible
     G = dense(lambda e: con.G(e.float() * con.M).double(), (6, n, n, n))[:, act]
     assert rank(torch.cat([Inc[rows][:, act], G])) == int(act.sum())
+
+
+def test_stencil_kernels_equal_the_operators():
+    """The Triton stencils (stencil.Stencil) compute the staggered operators they were read from, on a cubic and a
+    non-cubic grid."""
+    from monstr_mace.staggered import div, div_T
+    from monstr_mace.stencil import Stencil
+    torch.manual_seed(3)
+    for op, m_in, m_out in ((inc, 6, 6), (inc_T, 6, 6), (div, 6, 3), (div_T, 3, 6)):
+        st = Stencil.of(op, m_in, m_out, DEV)
+        for shape in ((12, 12, 12), (7, 9, 11)):
+            x = torch.randn(m_in, *shape, device=DEV)
+            ref = op(x)
+            assert float((st(x) - ref).abs().max()) < 1e-5 * float(ref.abs().max())

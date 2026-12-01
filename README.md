@@ -73,7 +73,8 @@ sbatch --array=1 scripts/gautschi/run_mace.sbatch                   # 512^3
 | `monstr_mace/projectors.py`, `fused_projector.py` | the parallel-beam projectors (PyTorch, and Triton for the solve) |
 | `monstr_mace/objective.py` | the objective: deviance plus priors |
 | `monstr_mace/problem.py` | the setup: data, calibration, density, support |
-| `monstr_mace/staggered.py` | the staggered grid's difference operators (strain, incompatibility) |
+| `monstr_mace/staggered.py` | the staggered grid's difference operators (strain, divergence, incompatibility) |
+| `monstr_mace/stencil.py` | those operators as single Triton kernels (constant-coefficient periodic stencils) |
 | `monstr_mace/constraint.py` | the mechanics constraint (virtual work at the faces) and its projection |
 | `monstr_mace/mace.py` | the solver and its agents (data, density, incompatibility prior, constraint) |
 | `scripts/` | the command-line steps and the Gautschi job scripts |

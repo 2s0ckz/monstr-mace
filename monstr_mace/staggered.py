@@ -100,6 +100,26 @@ def inc_rows(M):
     return (reach == 0).float()
 
 
+def div(S):
+    """The divergence of a stress S (6, n, n, n), at the faces (3, n, n, n): f_a = sum_b d_b S_ab."""
+    f = torch.zeros((3,) + S.shape[1:], device=S.device, dtype=S.dtype)
+    for a in range(3):
+        for b in range(3):
+            c = COMP[(a, b)]
+            f[a] += D(S[c], b, offsets(c))[0]
+    return f
+
+
+def div_T(f):
+    """The transpose of div."""
+    T = torch.zeros((6,) + f.shape[1:], device=f.device, dtype=f.dtype)
+    for a in range(3):
+        for b in range(3):
+            c = COMP[(a, b)]
+            T[c] += D_T(f[a], b, offsets(c))
+    return T
+
+
 def symgrad(u):
     """The strain (6, n, n, n) of a face displacement u (3, n, n, n)."""
     E = torch.zeros((6,) + u.shape[1:], device=u.device, dtype=u.dtype)
@@ -161,6 +181,6 @@ def _inverse(S, shift):
 
 def _apply_symbol(Sinv, r):
     """Sinv applied to the fields r (m, n, n, n) through the FFT."""
-    R = torch.stack([torch.fft.rfftn(x) for x in r], -1)
-    X = torch.einsum('...ab,...b->...a', Sinv, R)
-    return torch.stack([torch.fft.irfftn(X[..., a], s=r.shape[1:]) for a in range(r.shape[0])])
+    R = torch.fft.rfftn(r, dim=(1, 2, 3))                     # all fields in one batched transform
+    X = torch.einsum('xyzab,bxyz->axyz', Sinv, R)
+    return torch.fft.irfftn(X, s=r.shape[1:], dim=(1, 2, 3))

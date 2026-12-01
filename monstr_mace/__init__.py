@@ -8,6 +8,7 @@ The modules, in the order the pipeline uses them:
   objective       the objective: deviance plus priors (TomoObjective)
   problem         the setup: data, calibration, density and support (setup)
   staggered       the staggered grid's difference operators
+  stencil         those operators as single Triton kernels
   constraint      the mechanics constraint and its projection (Constraints)
   mace            the solver (MaceVCD)
   plotting        central slices of a result

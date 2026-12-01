@@ -13,7 +13,8 @@ dual by preconditioned conjugate gradients on the GPU.
 """
 import torch
 
-from .staggered import AX, COMP, D, D_T, _apply_symbol, _inverse, _symbol, edge_weights, offsets
+from .staggered import AX, COMP, _apply_symbol, _inverse, _symbol, div, div_T, edge_weights, offsets
+from .stencil import Stencil
 
 NU = 0.29                                  # Poisson ratio of iron
 FILL_MIN = 0.2                             # cells less filled than this hold no material (slivers barely constrained)
@@ -34,6 +35,7 @@ class Constraints:
         self.M = (self.wl > 0).float()                       # (6, n, n, n): the strain unknowns in the material
         self.lam, self.mu = NU / ((1 + NU) * (1 - 2 * NU)), 1 / (2 * (1 + NU))
         self.rtol, self.maxiter, self.dev, self.n = rtol, maxiter, dev, self.w.shape[0]
+        self.div, self.div_T = Stencil.of(div, 6, 3, dev), Stencil.of(div_T, 3, 6, dev)   # one Triton kernel each
         self.F = self._active()
         ones = torch.ones(6, self.n, self.n, self.n, device=dev)
         H = _symbol(lambda f: self.G(self.GT(f, ones), ones), 3, self.n, dev)
@@ -58,21 +60,10 @@ class Constraints:
 
     def G(self, E, wl=None):
         """The force at the faces (3, n, n, n): div(w C E)."""
-        S = (self.wl if wl is None else wl) * self._C(E)
-        f = torch.zeros((3,) + E.shape[1:], device=E.device, dtype=E.dtype)
-        for a in range(3):
-            for b in range(3):
-                c = COMP[(a, b)]
-                f[a] += D(S[c], b, offsets(c))[0]
-        return f
+        return self.div((self.wl if wl is None else wl) * self._C(E))
 
     def GT(self, f, wl=None):
-        T = torch.zeros((6,) + f.shape[1:], device=f.device, dtype=f.dtype)
-        for a in range(3):
-            for b in range(3):
-                c = COMP[(a, b)]
-                T[c] += D_T(f[a], b, offsets(c))
-        return self._C((self.wl if wl is None else wl) * T)
+        return self._C((self.wl if wl is None else wl) * self.div_T(f))
 
     def prec(self, r):
         return _apply_symbol(self.Hinv, r) * self.F
