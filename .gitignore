@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.idea/
+.vscode/
+build/
+dist/
+*.egg-info/
+.DS_Store
+
+# outputs and caches
+runs/
+results/
+logs/
+*.pt
+*.npz

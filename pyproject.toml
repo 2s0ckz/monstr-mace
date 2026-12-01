@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "monstr-mace"
+version = "0.1.0"
+description = "MACE reconstruction of Bragg-edge strain tomography with a hard mechanics constraint (MONSTR)"
+keywords = ["tomography", "strain", "Bragg edge", "neutron imaging", "MACE"]
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "mbirtorch",        # the hsnt branch: mbirtorch.hsnt.strain (spectral model, TomoFit)
+    "monstr",           # the constraint's stiffness, interior and traction helpers
+    "torch",
+    "triton",
+    "numpy",
+    "scipy",
+    "h5py",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["monstr_mace*"]
+
+[tool.setuptools.package-data]
+monstr_mace = ["resources/*.json"]

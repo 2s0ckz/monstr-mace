@@ -1,0 +1,13 @@
+{
+  "what": "How the VENUS autoreduced (and Harel's depot) FeCube images are made from the raw Timepix frames, reverse-engineered on run 15476 (Z, 0 deg), frames 1516-1793 (3.85-4.30 A), by comparing with our raw extraction. Reproduced to float32 precision (relative residual ~4e-8) on every chip interior pixel.",
+  "frame_matching": "autoreduced image k <-> raw frame with the same frame time (Spectra.txt shutter_time == FITS TOF within 40 ns); no whole-frame offset",
+  "count_loss": "corrected = raw / (1 - P), P = (c0 + sum of raw counts of this shutter window's frames up to AND INCLUDING the current frame) / N_TRIGS, per pixel",
+  "chip_alignment": {
+    "method": "scipy.ndimage.shift(chip, (dy, dx), order=3) on each 256x256 chip of the count-loss-corrected image (cubic spline; mode constant and nearest agree in the interior)",
+    "shifts_rows_cols_px": {"chip_0_0": [0.0, 0.0], "chip_0_1": [1.0, 2.4], "chip_1_0": [1.0, 0.0], "chip_1_1": [2.3, 2.3]},
+    "chip_index": "(row block, column block); row block 0 = image rows 0-255, column block 0 = columns 0-255",
+    "consequence": "chips 0_1 and 1_1 are interpolated (neighbouring pixels mixed, noise spatially correlated, not Poisson); chips 0_0 and 1_0 are whole-pixel moves"
+  },
+  "scripts": ["compare_raw_vs_autoreduced.py", "scratch: cmp_variants.py, cmp_chips.py, cmp_frac.py"],
+  "date": "2026-11-12"
+}
