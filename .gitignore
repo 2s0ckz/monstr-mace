@@ -14,3 +14,4 @@ results/
 logs/
 *.pt
 *.npz
+!monstr_mace/tables/*.npz

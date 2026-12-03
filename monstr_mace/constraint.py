@@ -13,7 +13,7 @@ dual by preconditioned conjugate gradients on the GPU.
 """
 import torch
 
-from .staggered import AX, COMP, _apply_symbol, _inverse, _symbol, div, div_T, edge_weights, offsets
+from .staggered import AX, COMP, _apply_symbol, _inverse, _symbol, _tri, div, div_T, edge_weights, offsets
 from .stencil import Stencil
 
 NU = 0.29                                  # Poisson ratio of iron
@@ -28,6 +28,8 @@ class Constraints:
     MONSTR's) restricted to the active faces.  The stopping rule is relative to G e, floored at 1e-6 ||G|| ||e||
     (MONSTR's), so a projection of a feasible field stops at once."""
 
+    CG_CHECK = 4                      # CG iterations between checks of the stopping rule (each check waits for the GPU)
+
     def __init__(self, w, dev, rtol=1e-6, maxiter=2000):
         w = torch.as_tensor(w, device=dev, dtype=torch.float32)
         self.w = torch.where(w > FILL_MIN, w, torch.zeros_like(w))
@@ -40,7 +42,8 @@ class Constraints:
         ones = torch.ones(6, self.n, self.n, self.n, device=dev)
         H = _symbol(lambda f: self.G(self.GT(f, ones), ones), 3, self.n, dev)
         self.gain = float(H.abs().amax()) ** 0.25                              # ~ ||G||
-        self.Hinv = _inverse(H, 1e-2 * float(torch.diagonal(H, dim1=-2, dim2=-1).real.mean()))
+        diag = [q for q, (i, j) in enumerate(_tri(3)) if i == j]
+        self.Hinv = _inverse(H, 3, 1e-2 * float(H[diag].real.mean()))           # packed Hermitian, in place
 
     def _active(self):
         """(3, n, n, n): the faces whose equation touches some stiffness (elsewhere G^T is zero; the dual stays 0)."""
@@ -76,10 +79,10 @@ class Constraints:
         z = torch.zeros_like(b) if z is None else z.clone()
         r = b - A(z) if bool(z.any()) else b.clone()
         tol2 = max(self.rtol ** 2 * float((b * b).sum()), (1e-6 * self.gain) ** 2 * float((e * e).sum()))
-        s = self.prec(r); p = s.clone(); rs = float((r * s).sum()); k = 0
-        while k < self.maxiter and float((r * r).sum()) > tol2:
-            Ap = A(p); al = rs / float((p * Ap).sum())
-            z.add_(p, alpha=al); r.sub_(Ap, alpha=al)
-            s = self.prec(r); rs_new = float((r * s).sum())
+        s = self.prec(r); p = s.clone(); rs = (r * s).sum(); k = 0
+        while k < self.maxiter and (k % self.CG_CHECK or float((r * r).sum()) > tol2):
+            Ap = A(p); al = rs / (p * Ap).sum()                                 # (scalars stay on the GPU)
+            z.add_(al * p); r.sub_(al * Ap)
+            s = self.prec(r); rs_new = (r * s).sum()
             p.mul_(rs_new / rs).add_(s); rs, k = rs_new, k + 1
         return (e - self.GT(z)) * self.M, z, k

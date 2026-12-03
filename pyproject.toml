@@ -27,4 +27,4 @@ test = ["pytest"]
 include = ["monstr_mace*"]
 
 [tool.setuptools.package-data]
-monstr_mace = ["resources/*.json"]
+monstr_mace = ["resources/*.json", "tables/*.npz"]

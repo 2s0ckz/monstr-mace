@@ -31,8 +31,10 @@ def _dense_B(fused, w, V0, E0):
 
 
 def test_data_agent_reaches_its_minimizer():
-    """The agent's point against a dense solve of its quadratic; the data see the strain at the cells, so its B is
-    _dense_B (I (+) to_centres)."""
+    """The agent's point against a dense solve of its quadratic; the data see the strain at the cells plus the lattice
+    offset delta on the normal components, so its B is _dense_B (I (+) to_centres (+) delta's column); delta has no
+    prox term, only the damping.  And best_offset's delta at the agent's (V, E) against the dense solve with (V, E)
+    held."""
     n = N_DATA
     _, _, _, fused = make_projectors(n, views=6)
     P, N = fused.V, n ** 3
@@ -46,28 +48,38 @@ def test_data_agent_reaches_its_minimizer():
     lamV, lamE, damp = 0.5 + torch.rand(n, n, n, device="cuda"), 2.0, 0.1
     vV, vE = V0 + 0.1 * torch.randn_like(V0), E0 + 1e-3 * torch.randn_like(E0)
     agent = DataAgentVCD(ProjectorOps(fused), w, n, sweeps=600)
-    agent.relinearize(V0, E0, g.clone(), F)                                     # (the agent keeps g and updates it)
-    Hd = torch.cat([agent.HdV.reshape(-1), agent.HdE.reshape(-1)]).double()
+    d0 = 3e-4
+    agent.relinearize(V0, E0, d0, g.clone(), F)                                # (the agent keeps g and updates it)
+    Hd = torch.cat([agent.HdV.reshape(-1), agent.HdE.reshape(-1), torch.tensor([agent.Hd], device="cuda")]).double()
     agent.set_prox(lamV, lamE, damp)
     xV, xE = agent(vV, vE)
-    x = torch.cat([xV.reshape(-1), xE.reshape(-1)]).double()
+    x = torch.cat([xV.reshape(-1), xE.reshape(-1), torch.tensor([agent.Xd], device="cuda")]).double()
     # x = (V (N), E staggered (6 N)) -> per voxel (V_j, E_j at the cell)
     Tc = dense(lambda e: to_centres(e), (6, n, n, n))
-    M = torch.zeros(7 * N, 7 * N, dtype=torch.float64, device="cuda")
+    M = torch.zeros(7 * N, 7 * N + 1, dtype=torch.float64, device="cuda")
     M[0::7, :N] = torch.eye(N, dtype=torch.float64, device="cuda")
     for c in range(6):
-        M[1 + c::7, N:] = Tc[c * N:(c + 1) * N]
-    B = _dense_B(fused, w, V0, to_centres(E0).permute(1, 2, 3, 0)) @ M
+        M[1 + c::7, N:7 * N] = Tc[c * N:(c + 1) * N]
+    for c in range(3):
+        M[1 + c::7, 7 * N] = 1.0                                                # delta: every cell's normal strains
+    Ec0 = to_centres(E0).permute(1, 2, 3, 0).clone()
+    Ec0[..., :3] += d0
+    B = _dense_B(fused, w, V0, Ec0) @ M
     Fb = torch.block_diag(*F.double())
-    lam = torch.cat([lamV.reshape(-1), torch.full((6 * N,), lamE, device="cuda")]).double()
-    x0 = torch.cat([V0.reshape(-1), E0.reshape(-1)]).double()
-    v = torch.cat([vV.reshape(-1), vE.reshape(-1)]).double()
+    lam = torch.cat([lamV.reshape(-1), torch.full((6 * N,), lamE, device="cuda"), torch.zeros(1, device="cuda")]).double()
+    x0 = torch.cat([V0.reshape(-1), E0.reshape(-1), torch.tensor([d0], device="cuda")]).double()
+    v = torch.cat([vV.reshape(-1), vE.reshape(-1), torch.zeros(1, device="cuda")]).double()
     H = B.T @ Fb @ B + torch.diag(lam + damp * Hd)
     x_star = x0 + torch.linalg.solve(H, -(B.T @ g.double().reshape(-1)) - lam * (x0 - v))
     assert float((x - x_star).norm() / (x_star - x0).norm()) < 1e-3
-    # the agent's running ray gradient s = g + F B (x - x0)
-    s = g.double().reshape(-1) + Fb @ (B @ (x - x0))
+    s = g.double().reshape(-1) + Fb @ (B @ (x - x0))                           # the agent's running ray gradient
     assert float((agent.s.double().reshape(-1) - s).norm() / s.norm()) < 1e-3
+    # best_offset: the delta minimizing Q at the agent's (V, E), with (V, E) held
+    dh = agent.best_offset(xV, xE)
+    bcol = B[:, -1]                                                             # delta's column
+    gy = g.double().reshape(-1) + Fb @ (B[:, :-1] @ (x - x0)[:-1])
+    z = -float(bcol @ gy) / float(bcol @ Fb @ bcol)
+    assert abs(dh - d0 - z) < 1e-3 * abs(z)
 
 
 def test_strain_agent_is_exact():
@@ -78,7 +90,7 @@ def test_strain_agent_is_exact():
     agent.RTOL = 1e-7
     v = torch.randn(6, n, n, n, device="cuda")
     out = agent(v, lam)
-    K = dense(lambda e: inc_T(inc(e) * agent.rows.double() * agent.W.double()), (6, n, n, n))
+    K = dense(lambda e: inc_T(inc(e) * agent.rw.double()), (6, n, n, n))
     A = (2 * lam_E + lam) * torch.eye(6 * n ** 3, dtype=torch.float64, device="cuda") + s * K
     ref = torch.linalg.solve(A, lam * v.double().reshape(-1)).reshape(6, n, n, n)
     assert float((out.double() - ref).abs().max()) < 1e-4 * float(ref.abs().max())

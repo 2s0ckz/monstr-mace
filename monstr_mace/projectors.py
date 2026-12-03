@@ -15,6 +15,7 @@ PixelProjector covers every detector bin.  SlabProjector is the same operator wi
 RaySubset restricts a projector to the rays the fit keeps.  fused_projector.FusedProjector is the same operator on the
 kept rays as two Triton kernels; the solver uses it.
 """
+import hashlib
 import math
 
 import numpy as np
@@ -128,6 +129,27 @@ class PixelProjector:
 
 
 AXDIM = {0: 4, 1: 3, 2: 2}           # sample coordinate (x, y, z) -> volume dimension in the sampler layout (1, Q, z, y, x)
+
+
+def _geometry_hash(*arrays):
+    """A digest of arrays' values (tensors or numpy)."""
+    h = hashlib.sha1()
+    for x in arrays:
+        x = x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
+        h.update(np.ascontiguousarray(x).tobytes())
+    return h.hexdigest()
+
+
+def _pixel_geometry_key(self):
+    """The geometry's key (TomoFit tells by it whether the geometry changed): a digest of every scan's beam, detector
+    axes and detector positions, and the sample points."""
+    if getattr(self, "_gkey", None) is None:
+        self._gkey = ("monstr-mace pixel", self.n, _geometry_hash(
+            self.t, *[self.geo[S][k] for S in self.order for k in ("n", "u", "a", "rows", "cols")]))
+    return self._gkey
+
+
+PixelProjector.geometry_key = _pixel_geometry_key
 
 
 class SlabProjector(PixelProjector):
@@ -267,6 +289,12 @@ class RaySubset:
 
     def weights(self):
         return self.inner.weights()[self.idx.cpu().numpy() // self.inner.rays_per_view]
+
+    def geometry_key(self):
+        """The inner projector's geometry and the kept rays."""
+        if getattr(self, "_gkey", None) is None:
+            self._gkey = ("subset", self.inner.geometry_key(), _geometry_hash(self.idx))
+        return self._gkey
 
     def with_q(self, Q):
         return self

@@ -158,29 +158,50 @@ def to_centres_T(G):
     return out
 
 
+def _tri(m):
+    """The upper triangle of an m x m matrix, (a, b) with a <= b: a Hermitian matrix is stored as these entries."""
+    return [(a, b) for a in range(m) for b in range(a, m)]
+
+
 def _symbol(apply, m, n, dev):
-    """The periodic symbol (n, n, n // 2 + 1, m, m) of a translation-invariant operator on m fields, from impulses."""
-    S = torch.zeros(n, n, n // 2 + 1, m, m, dtype=torch.complex64, device=dev)
+    """The periodic symbol of a symmetric translation-invariant operator on m fields, from impulses: per frequency a
+    Hermitian m x m matrix, stored as its upper triangle (len(_tri(m)), n, n, n // 2 + 1)."""
+    tri = _tri(m)
+    S = torch.zeros(len(tri), n, n, n // 2 + 1, dtype=torch.complex64, device=dev)
     for b in range(m):
         e = torch.zeros(m, n, n, n, device=dev)
         e[b, 0, 0, 0] = 1.0
         r = apply(e)
-        for a in range(m):
-            S[..., a, b] = torch.fft.rfftn(r[a])
+        for q, (i, j) in enumerate(tri):
+            if j == b:
+                S[q] = torch.fft.rfftn(r[i])
     return S
 
 
-def _inverse(S, shift):
-    """(S + shift I)^-1 per frequency, slab by slab in double precision, stored in single."""
-    eye = torch.eye(S.shape[-1], device=S.device, dtype=torch.complex128)
-    out = torch.empty_like(S)
-    for i in range(S.shape[0]):
-        out[i] = torch.linalg.inv(S[i].to(torch.complex128) + shift * eye).to(torch.complex64)
-    return out
+def _inverse(S, m, shift):
+    """(S + shift I)^-1 per frequency, in place in S's packed storage: slab by slab, unpacked in double precision."""
+    tri = _tri(m)
+    eye = torch.eye(m, device=S.device, dtype=torch.complex128)
+    for k in range(S.shape[1]):
+        full = torch.empty(S.shape[2:] + (m, m), device=S.device, dtype=torch.complex128)
+        for q, (i, j) in enumerate(tri):
+            full[..., i, j] = S[q, k]
+            full[..., j, i] = S[q, k].conj()
+        inv = torch.linalg.inv(full + shift * eye)
+        for q, (i, j) in enumerate(tri):
+            S[q, k] = inv[..., i, j].to(torch.complex64)
+    return S
 
 
-def _apply_symbol(Sinv, r):
-    """Sinv applied to the fields r (m, n, n, n) through the FFT."""
+def _apply_symbol(P, r):
+    """The packed Hermitian symbol P applied to the fields r (m, n, n, n) through the FFT, one matrix entry at a time
+    (no full m x m array per frequency)."""
+    m = r.shape[0]
     R = torch.fft.rfftn(r, dim=(1, 2, 3))                     # all fields in one batched transform
-    X = torch.einsum('xyzab,bxyz->axyz', Sinv, R)
+    X = torch.zeros_like(R)
+    for q, (i, j) in enumerate(_tri(m)):
+        X[i].addcmul_(P[q], R[j])
+        if i != j:
+            X[j].addcmul_(P[q].conj(), R[i])
+    del R
     return torch.fft.irfftn(X, s=r.shape[1:], dim=(1, 2, 3))

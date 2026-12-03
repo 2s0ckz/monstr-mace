@@ -13,7 +13,6 @@ FusedProjector(raysubset) stands in for projectors.RaySubset: fwd_b / back_b in 
 in PixelProjector's sampler layout (1, Q, z, y, x), fwd / back as RaySubset's; inner (the SlabProjector) and idx are
 kept for problem.ray_entries and weights().
 """
-import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -131,6 +130,10 @@ class FusedProjector:
     (float32): 12 bytes, 0.28 GB at 512^3."""
 
     BLOCK = 64
+
+    def geometry_key(self):
+        """The RaySubset's: the same rays through the same geometry."""
+        return self.rs.geometry_key()
 
     def __init__(self, rs):
         inner, idx = rs.inner, rs.idx

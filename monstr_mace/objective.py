@@ -8,6 +8,8 @@ kept alive:
   - the projections fill one buffer in the projector's own layout instead of a concatenation and its permuted copy,
     and on a SlabProjector or FusedProjector they skip the strain channels whose view weights are all zero;
   - density_step keeps each trial's loss, not its volumes, and frees the back projections once used.
+With the globals frozen, a reduced likelihood (reduced.ReducedLikelihood, the attribute `reduced`) can stand in for the
+model's: data_loss then projects the volumes and evaluates it.
 """
 import torch
 
@@ -26,21 +28,25 @@ class TomoObjective(tomo.TomoFit):
         """This method takes one damped Gauss-Newton step on the density, with the strain held at zero.
 
         The step is Harel's volume step (TomoFit.volume_step) restricted to the density: CG on the Gauss-Newton system
-        with the Jacobi preconditioner, then his line search.  A rejected step raises the damping tenfold and is solved
-        again, at most six times.  The setup uses it to regularize the density before the support is found.
+        with the Jacobi preconditioner, then his line search. With `reduced`, the rays' gradient and curvature (and the
+        line search's deviances) are the reduced likelihood's (its exact Hessian, clipped).  A rejected step raises the
+        damping tenfold and is solved again, at most six times.  The setup uses it to regularize the density before the support is found.
         """
         assert not bool(self.E.any()), "density_step holds the strain at zero"
         fit, R = self.fit, self.R
         self.sync()
         cache = fit._state(fit.g)
         P = fit.T.shape[0]
-        G = torch.zeros(P, 2 * R, device=fit.T.device, dtype=torch.float32)
-        F = torch.zeros(P, 2 * R, 2 * R, device=fit.T.device, dtype=torch.float32)
-        devs = []
-        with torch.no_grad():
-            for sl in fit.chunks():
-                G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
-        fit.remember_data_loss(all_sum_float(sum(devs), fit.T.device))
+        if self.reduced is not None:                                           # the rays' system from the reduced model
+            G, F = (x.float() for x in self.reduced.system(fit.W[:, 0], fit.eps[:, 0]))
+        else:
+            G = torch.zeros(P, 2 * R, device=fit.M.dev, dtype=torch.float32)
+            F = torch.zeros(P, 2 * R, 2 * R, device=fit.M.dev, dtype=torch.float32)
+            devs = []
+            with torch.no_grad():
+                for sl in fit.chunks():
+                    G[sl], F[sl] = fit.ray_system(sl, cache, deviance=devs)
+            fit.remember_data_loss(all_sum_float(sum(devs), fit.M.dev))
         FWW = F[:, :R, :R].contiguous()                                        # the strain is held: only the density's
         del F
         V, E = self.V, self.E
@@ -114,6 +120,15 @@ class TomoObjective(tomo.TomoFit):
                                                   if (inner.geo[S]['w'][:, c] != 0).any()], device=inner.dev)
                 for S in inner.order})
         return self._chan_kw
+
+    reduced = None                                                              # a reduced.ReducedLikelihood, or None
+
+    def data_loss(self, V=None, E=None):
+        """TomoFit.data_loss; with `reduced`, the reduced likelihood at the volumes' ray maps."""
+        if self.reduced is None:
+            return super().data_loss(V, E)
+        W, eps = self.rays(self.V if V is None else V, self.E if E is None else E)
+        return self.reduced.loss(W[:, 0], eps[:, 0])
 
     def _fwd(self, V, VE):
         R, C = self.R, self.C

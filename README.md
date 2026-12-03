@@ -15,13 +15,16 @@ material (from the CT's support and, near its surface, the CT's attenuation), so
 is zero. The strain prior penalizes the incompatibility (the source of the residual stress) over the rows that lie
 inside the material.
 
-At 64³ one run takes about 2.5 min on a workstation GPU (RTX 3070). The setup at 512³ (a 384³ crop, 23 M rays) takes an
-hour once on an H100 and is cached.
+On the full spectrum (2,861 wavelength bins) one run takes about 7 min at 64³ on a workstation GPU (RTX 3070). At 512³
+(a 384³ crop, 23 M rays) the setup takes 98 min once on an H100 and is cached; the solve then takes about 1.5 h.
 
 ## Installing
 
 The package needs PyTorch with CUDA, Triton, and the sibling repository `mbirtorch`, hsnt branch
-(`mbirtorch.hsnt.strain`: the spectral model and `TomoFit`).
+(`mbirtorch.hsnt.strain`: the spectral model and `TomoFit`). A few changes this package needs from that branch, which
+it does not have yet (a minimum edge width, held contamination thresholds, lower-memory kernel Jacobians, pickling of a
+saved fit, projector geometry keys, the GPU memory cap in its budget), are applied from here when `monstr_mace` is
+imported (`monstr_mace/mbirtorch_hooks.py`); each is skipped once the branch has it.
 
 With both repositories checked out side by side, either put them on `PYTHONPATH`:
 
@@ -56,12 +59,25 @@ Three environment variables locate the data:
    density); later runs start from the cache.
 4. **The figure**: `python scripts/plot_strain_slices.py mace_32`.
 
+The full-spectrum pipeline (Harel's autoreduced copy of every wavelength frame) first bins the TIFFs
+(`scripts/reduce_fullspec.py OUT 40 B`, linked as `$SPECTRAL_DATA/fullspec_b<B>`), then runs, for example at 64³:
+
+```bash
+python scripts/run_mace.py --bin 8 --source fullspec --ct ct_mbir_b2 --kernel 0 0.00118 0.00039 0.00059 0 0.0002   --cal_joint --cal_rounds 5 --cal_moments --edge_width 0.5 --reduced --reduced_terms 12 128 --reduced_eps 4000   --loop_globals h c --out fullspec_64
+```
+
+The resolution kernel is held at Harel's nickel calibration (`--kernel`); the edge heights and the smooth part are
+refit after every outer step (`--loop_globals h c`).
+
 On a workstation whose GPU drives the displays, every script caps its GPU memory at `GPU_CAP_GB` (default 3 GB). On
 Gautschi, `scripts/gautschi/run_mace.sbatch` and `run_ct_support.sbatch` set it to 80 GB for an H100:
 
 ```bash
 sbatch --export=ALL,BIN=1 scripts/gautschi/run_ct_support.sbatch   # the 512^3 support
-sbatch --array=1 scripts/gautschi/run_mace.sbatch                   # 512^3
+sbatch --array=1 scripts/gautschi/run_mace.sbatch                   # 512^3, the 278-bin window
+sbatch --array=1 scripts/gautschi/reduce_fullspec.sbatch            # 512^3 on the full spectrum: bin the TIFFs,
+sbatch --array=1 scripts/gautschi/cache_fullspec.sbatch             # build the load cache on a CPU node,
+sbatch scripts/gautschi/run_mace_fullspec_512.sbatch                # then the run (two GPUs' share of host memory)
 ```
 
 ## Layout
@@ -73,9 +89,14 @@ sbatch --array=1 scripts/gautschi/run_mace.sbatch                   # 512^3
 | `monstr_mace/projectors.py`, `fused_projector.py` | the parallel-beam projectors (PyTorch, and Triton for the solve) |
 | `monstr_mace/objective.py` | the objective: deviance plus priors |
 | `monstr_mace/problem.py` | the setup: data, calibration, density, support |
+| `monstr_mace/calmoments.py` | the calibration's sums through moments of the data in each ray's iron amount |
+| `monstr_mace/reduced.py` | the reduced likelihood: each ray's data as a few numbers, its misfit a polynomial in (W, ε) |
+| `monstr_mace/tables/fe_alpha.npz` | iron's cross-section table (`scripts/make_fe_table.py`, from NCrystal) |
 | `monstr_mace/staggered.py` | the staggered grid's difference operators (strain, divergence, incompatibility) |
 | `monstr_mace/stencil.py` | those operators as single Triton kernels (constant-coefficient periodic stencils) |
 | `monstr_mace/constraint.py` | the mechanics constraint (virtual work at the faces) and its projection |
 | `monstr_mace/mace.py` | the solver and its agents (data, density, incompatibility prior, constraint) |
+| `monstr_mace/plotting.py`, `utils.py` | central slices of a result; the GPU memory cap |
+| `monstr_mace/mbirtorch_hooks.py` | the changes this package needs from mbirtorch's hsnt branch, applied at import |
 | `scripts/` | the command-line steps and the Gautschi job scripts |
 | `tests/` | checks on small synthetic geometries (need a CUDA GPU): `python -m pytest tests` |

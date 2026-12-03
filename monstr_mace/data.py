@@ -24,10 +24,22 @@ band, and dx_view from a sinusoid fitted to the column centroid of this data's a
 
 The locations of the data are set by the environment variables SPECTRAL_DATA (the extraction's folder),
 SPECTRAL_V4 (the v4 HDF5 file) and SPECTRAL_CACHE (where the binned data are cached).
+
+A second source, "fullspec", has every frame (1.00-6.03 A, all of iron's edges in that range): Harel's copy of the
+facility's autoreduced images (count-loss corrected, chips aligned by interpolation), summed on Gautschi over 8 x 8
+pixel blocks by scripts/reduce_fullspec.py (folder fullspec_b8 in SPECTRAL_DATA; a copy over 4 x 4 blocks,
+fullspec_b4, serves binnings 4 and 12; fullspec_copy picks the copy).  Its counts are not raw, so its dose is the
+open beam at the view's charge (the dispersion is measured, noise='measure'), and its detector positions have no chip
+shifts (the images are aligned).  Its wavelengths are the facility's frame times (every run's _Spectra.txt) converted
+like the extraction's, (t + offset) / us_per_angstrom: Harel's own wave_angstrom.npy omits the 6320 us offset and
+reads 0.997 A short.  Its open-beam folders observation_01..13 are the open-beam runs in run order (checked against
+this extraction: totals within 0.25%, median bin 0.1%; the copy comes from a slightly different reduction).
 """
 import glob
 import json
 import os
+import struct
+import zipfile
 
 import h5py
 import numpy as np
@@ -37,6 +49,8 @@ RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources"
 DATA = os.environ.get("SPECTRAL_DATA", r"D:\Documents\Purdue\Bouman\MONSTR\RealData\11-2026\fecube_spectral")
 V4 = os.environ.get("SPECTRAL_V4", r"D:\Documents\Purdue\Bouman\MONSTR\RealData\11-2026\FeCube_strain_projections_v4.h5")
 CACHE = os.environ.get("SPECTRAL_CACHE", os.path.join(DATA, "cache"))
+FULLSPEC_BINS = (8, 4, 1)                 # the full-spectrum copies' binnings (reduce_fullspec.py), coarsest first
+SOURCES = ("window", "fullspec")          # the extraction's 3.85-4.30 A window of raw counts; the full spectrum
 DROP_RUNS = {15517}                       # scan Z, labelled 139.876 deg: a mislabelled flat-face pose (ORNL's own note)
 NPIX, CHIP = 512, 256
 CUBE_HALF_PX = 160                        # the cube's half side in detector pixels (17.6 mm cube = 320 px)
@@ -76,6 +90,25 @@ def read_run(path):
                     us_per_A=float(h.attrs["us_per_angstrom"]), offset_us=float(h.attrs["offset_us"]))
     keep = 1.0 - (c0[None] + np.cumsum(R, 0)) / trig[:, None, None]          # 1 - P, the facility's law
     return R, keep, tof, meta
+
+
+def run_meta(path):
+    """One run's metadata (as read_run's meta), without its counts."""
+    with h5py.File(path, "r") as h:
+        nex = json.loads(h.attrs["nexus"])
+        motor = nex.get("DASlogs_average", {}).get("BL10:Mot:rot1.RBV")
+        return dict(run=int(h.attrs["run"]), angle=float(h.attrs["angle_deg"]), charge_pC=float(nex["proton_charge"]),
+                    motor_deg=float("nan") if motor is None else float(motor),
+                    us_per_A=float(h.attrs["us_per_angstrom"]), offset_us=float(h.attrs["offset_us"]))
+
+
+def frame_wavelengths(data=DATA):
+    """Every frame's wavelength (A): the facility's frame times (a run's _Spectra.txt; all runs share them), converted
+    with the extraction's offset and scale."""
+    sp = sorted(glob.glob(os.path.join(data, "side_files", "**", "*_Spectra.txt"), recursive=True))
+    t = np.loadtxt(sp[0], delimiter=",", skiprows=1)[:, 0]
+    meta = run_meta(sorted(glob.glob(os.path.join(data, "runs", "ct_*.h5")))[0])
+    return (t * 1e6 + meta["offset_us"]) / meta["us_per_A"]
 
 
 def chip_shift_images(X, order=3):
@@ -164,16 +197,16 @@ def open_beam(data, obs):
     return D / len(obs), lam, ref
 
 
-def detector_positions(b, dy, dx_views):
+def detector_positions(b, dy, dx_views, chip_shifts=True):
     """This function returns the row positions (nb, nb) and column positions (V, nb, nb) of the binned pixels.
 
     The positions are in the v4 frame (the array layout of the data after to_v4), in voxel units, centred.  Each
-    chip's alignment shift is included.
+    chip's alignment shift is included (chip_shifts=False: images already aligned, as the facility's).
     """
     nb = NPIX // b
     ic = np.arange(nb) * b + (b - 1) / 2                                      # bin centres, camera pixel index
     sy = np.zeros((nb, nb)); sx = np.zeros((nb, nb))
-    for (cy, cx), (ddy, ddx) in CHIP_SHIFT.items():
+    for (cy, cx), (ddy, ddx) in (CHIP_SHIFT.items() if chip_shifts else ()):
         sl = (slice(cy * CHIP // b, (cy + 1) * CHIP // b), slice(cx * CHIP // b, (cx + 1) * CHIP // b))
         sy[sl], sx[sl] = ddy, ddx
     cam_i = ic[:, None] + sy                                                 # facility-frame position of each camera bin
@@ -226,27 +259,110 @@ def load_scan(S, views, b, data=DATA, log=print):
                 dx_v4=vw["dx_v4"], dy=vw["dy"], att_b=bin_sum(att, b) / b ** 2)
 
 
-def load_all(b, data=DATA, cache=CACHE, log=print):
-    """This function returns the three scans (order Z, X, Y) at binning b, with T and d in float16.
+def fullspec_copy(b, data=DATA):
+    """The full-spectrum copy to read binning b from: (its folder, its binning), the coarsest copy in `data`
+    (fullspec_b<B>, B in FULLSPEC_BINS) whose binning divides b."""
+    for B in FULLSPEC_BINS:
+        src = os.path.join(data, f"fullspec_b{B}")
+        if b % B == 0 and os.path.isdir(src):
+            return src, B
+    raise FileNotFoundError(f"no full-spectrum copy in {data} whose binning divides {b} (reduce_fullspec.py makes them)")
 
-    The result is cached per binning in the folder `cache`: one npz of named arrays (each scan's T and d) and a
-    pickled dict of the rest.
+
+def load_scan_fullspec(S, views, b, data=DATA, log=print):
+    """This function returns the inputs of scan S at binning b from the full-spectrum copy (fullspec_copy), as
+    load_scan's: T = S / d and d = the open beam (per pC, averaged over the scan's open-beam runs) at the view's
+    charge, every frame."""
+    src, B = fullspec_copy(b, data)
+    f = b // B
+    vw = views[S]
+    obs = ob_runs(data, int(vw["runs"].min()))
+    ob_all = sorted(int(os.path.basename(p).split("_")[2].split(".")[0])
+                    for p in glob.glob(os.path.join(data, "runs", "ob_OB_*.h5")))
+    D = Dsum = None
+    for r in obs:                                                             # observation_NN: the NN-th open-beam run
+        z = np.load(os.path.join(src, "open_beam", f"observation_{ob_all.index(r) + 1:02d}.npz"))
+        q = run_meta(run_file(data, r))["charge_pC"]
+        X, Xs = z["binned"].astype(np.float64) / q, z["sum_full"].astype(np.float64) / q
+        D, Dsum = (X, Xs) if D is None else (D + X, Dsum + Xs)
+    D, Dsum = D / len(obs), Dsum / len(obs)
+    lam = frame_wavelengths(data)
+    folders = sorted(glob.glob(os.path.join(src, f"{S.lower()}_axis_projections", "angle_*.npz")))
+    labels = np.array([float(os.path.basename(p)[6:-4].replace("_", ".")) for p in folders])
+    log(f"{S}: {len(vw['runs'])} views (full spectrum, {len(lam)} frames {lam[0]:.3f}-{lam[-1]:.3f} A), open beam runs "
+        f"{obs}, bin {b}")
+    nb, K = NPIX // b, len(lam)
+    T = np.zeros((len(vw["runs"]), nb, nb, K), np.float16)
+    d = np.zeros_like(T)
+    att = np.zeros((len(vw["runs"]), NPIX, NPIX))
+    meta_v = []
+    for v, run in enumerate(vw["runs"]):
+        hit = np.where(np.abs(labels - vw["ang_deg"][v]) < 0.01)[0]
+        assert len(hit) == 1, (S, run, vw["ang_deg"][v], labels[hit])
+        meta = run_meta(run_file(data, run))
+        assert abs(meta["motor_deg"] - vw["ang_deg"][v]) < 0.01, (run, meta["motor_deg"], vw["ang_deg"][v])
+        z = np.load(folders[hit[0]])
+        Sb = bin_sum(z["binned"].astype(np.float64), f)
+        db = bin_sum(D * meta["charge_pC"], f)
+        T[v] = np.moveaxis(to_v4(np.divide(Sb, db, out=np.zeros_like(Sb), where=db > 0)), 0, -1)
+        d[v] = np.moveaxis(to_v4(db), 0, -1)
+        ratio = np.divide(z["sum_full"], Dsum * meta["charge_pC"], out=np.ones((NPIX, NPIX)), where=Dsum > 0)
+        att[v] = to_v4(-np.log(np.clip(ratio, 1e-3, None)))                 # (pixels without open beam: no attenuation)
+        meta_v.append(meta)
+    dx, resid = centring_dx(att, vw["ang_deg"], vw["band"])
+    diff = dx - vw["dx_v4"]
+    log(f"{S}: centring from this data vs from the v4 transmission: max |dx difference| {np.abs(diff).max()} px "
+        f"(views differing: {int((diff != 0).sum())}), centroid fit residual {resid:.2f} px")
+    rows, cols = detector_positions(b, vw["dy"], dx, chip_shifts=False)
+    return dict(T=T, d=d, lam=lam, rows=rows, cols=cols, ang=np.radians(vw["ang_deg"]), runs=vw["runs"],
+                charge_pC=np.array([m["charge_pC"] for m in meta_v]), ob_runs=obs, mode="fullspec", b=b, dx=dx,
+                dx_v4=vw["dx_v4"], dy=vw["dy"], att_b=bin_sum(att, b) / b ** 2)
+
+
+def load_all(b, data=DATA, cache=CACHE, log=print, source="window"):
+    """This function returns the three scans (order Z, X, Y) at binning b, with T and d in float16, from `source`
+    ("window": the extraction's raw counts; "fullspec": the full-spectrum copy).
+
+    The result is cached per binning and source in the folder `cache`: one npz of named arrays (each scan's T and d)
+    and a pickled dict of the rest.  A cached T and d are memory-mapped from the file, not read into memory: at
+    binning 1 the three scans' arrays take 460 GB, of which the fit keeps 58% (setup reads each scan's twice: the
+    calibration's rebinning, then the kept rays).
     """
-    path = None if cache is None else os.path.join(cache, f"spectral_b{b}_exact_v2.npz")
+    assert source in SOURCES, source
+    tag = "exact_v2" if source == "window" else "fullspec_v1"
+    path = None if cache is None else os.path.join(cache, f"spectral_b{b}_{tag}.npz")
     if path and os.path.exists(path):
         z = np.load(path, allow_pickle=True)
         scans = z["scans"].item()
         for S in SCANS:
             for k in ("T", "d"):
-                scans[S][k] = (scans[S][k] if k in scans[S] else z[f"{S}_{k}"]).astype(np.float16, copy=False)
+                scans[S][k] = (scans[S][k] if k in scans[S] else npz_memmap(path, f"{S}_{k}")).astype(np.float16, copy=False)
         return scans
     views = v4_views()
-    scans = {S: load_scan(S, views, b, data, log) for S in SCANS}
+    load = load_scan if source == "window" else load_scan_fullspec
+    scans = {S: load(S, views, b, data, log=log) for S in SCANS}
     if path:
         os.makedirs(cache, exist_ok=True)
         rest = {S: {k: v for k, v in sc.items() if k not in ("T", "d")} for S, sc in scans.items()}
         np.savez(path, scans=np.array(rest, dtype=object), **{f"{S}_{k}": scans[S][k] for S in SCANS for k in ("T", "d")})
     return scans
+
+
+def npz_memmap(path, name):
+    """The array `name` of an uncompressed npz (np.savez), memory-mapped read-only."""
+    with zipfile.ZipFile(path) as zf:
+        info = zf.getinfo(name + ".npy")
+    assert info.compress_type == zipfile.ZIP_STORED, (path, name)
+    with open(path, "rb") as fh:
+        fh.seek(info.header_offset)
+        local = fh.read(30)                                                   # the zip member's local header
+        n_name, n_extra = struct.unpack("<HH", local[26:30])
+        fh.seek(info.header_offset + 30 + n_name + n_extra)
+        version = np.lib.format.read_magic(fh)
+        shape, fortran, dtype = (np.lib.format.read_array_header_1_0(fh) if version == (1, 0)
+                                 else np.lib.format.read_array_header_2_0(fh))
+        offset = fh.tell()
+    return np.memmap(path, dtype=dtype, mode="r", shape=shape, order="F" if fortran else "C", offset=offset)
 
 
 def rebin(scan, f):

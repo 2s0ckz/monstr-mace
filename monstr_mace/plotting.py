@@ -13,7 +13,7 @@ def plot_central_slices(run, lim=1500.0):
 
     Args:
         run (str): A folder written by scripts/run_mace.py (results.json and vol_mace.npz).
-        lim (float, optional): The colour scale's limit for the strain, in microstrain.  Defaults to 1500.
+        lim (float, optional): The color scale's limit for the strain, in microstrain.  Defaults to 1500.
 
     Returns:
         str: The path of the figure, strain_central_slices.png in the run's folder.
@@ -29,9 +29,9 @@ def plot_central_slices(run, lim=1500.0):
     idx = np.argwhere(M)
     cz, cy, cx = (idx.min(0) + idx.max(0)) // 2
     ext = [-n / 2 * vox, n / 2 * vox, n / 2 * vox, -n / 2 * vox]
-    planes = [("z = centre (x-y plane)", lambda A: A[cz], "x (mm)", "y (mm)"),
-              ("y = centre (x-z plane)", lambda A: A[:, cy, :], "x (mm)", "z (mm)"),
-              ("x = centre (y-z plane)", lambda A: A[:, :, cx], "y (mm)", "z (mm)")]
+    planes = [("z = center (x-y plane)", lambda A: A[cz], "x (mm)", "y (mm)"),
+              ("y = center (x-z plane)", lambda A: A[:, cy, :], "x (mm)", "z (mm)"),
+              ("x = center (y-z plane)", lambda A: A[:, :, cx], "y (mm)", "z (mm)")]
     fig, ax = plt.subplots(3, 7, figsize=(22, 9.6), constrained_layout=True)
     for i, (title, take, xl, yl) in enumerate(planes):
         m = take(M)
